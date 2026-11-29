@@ -1,4 +1,4 @@
-name: Stage 4-B synthetic-only evidence contracts
+name: Stage 4-B offline evidence contracts
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -24,14 +24,14 @@ jobs:
           mkdir -p .work
           mkdir .work/stage4b-synthetic .work/stage4b-checks
           git show -s --format='%H%n%T%n%P' HEAD > .work/stage4b-synthetic/commit-tree-parent.txt
-          printf '%s\n%s\n%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_EVENT_NAME" > .work/stage4b-synthetic/ci-run.txt
+          printf '%s\n%s\n%s\n%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_EVENT_NAME" "$GITHUB_SHA" > .work/stage4b-synthetic/ci-run.txt
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: Run synthetic and 4-A regression tests
+      - name: Run offline and 4-A regression tests
         run: |
           set +e
-          TEST_SCRATCH="$PWD/.work/stage4b-checks" node --test repro/r2215-stage4a/observer.test.cjs repro/stage4b-synthetic/coordinator.test.cjs > .work/stage4b-synthetic/test.stdout 2> .work/stage4b-synthetic/test.stderr
+          TEST_SCRATCH="$PWD/.work/stage4b-checks" node --test --test-reporter=tap repro/r2215-stage4a/observer.test.cjs repro/stage4b-synthetic/*.test.cjs > .work/stage4b-synthetic/test.stdout 2> .work/stage4b-synthetic/test.stderr
           code=$?
           printf '%s\n' "$code" > .work/stage4b-synthetic/test.exit
           cat .work/stage4b-synthetic/test.stdout
@@ -46,9 +46,16 @@ jobs:
           printf '%s\n' "$code" > .work/stage4b-synthetic/entry.exit
           cat .work/stage4b-synthetic/entry.stderr >&2
           exit "$code"
-      - name: Inventory exact original evidence
+      - name: Inventory original evidence and validate record consistency
         if: always()
-        run: node repro/stage4b-synthetic/evidence.cjs manifest .work/stage4b-synthetic
+        run: |
+          set +e
+          node repro/stage4b-synthetic/evidence.cjs manifest .work/stage4b-synthetic
+          code=$?
+          if test -f .work/stage4b-synthetic/manifest.json; then
+            cat .work/stage4b-synthetic/manifest.json
+          fi
+          exit "$code"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
