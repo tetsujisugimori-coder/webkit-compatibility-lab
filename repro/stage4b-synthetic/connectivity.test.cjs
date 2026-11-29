@@ -127,12 +127,25 @@ test('raw record audit rejects contradictory evidence even when reported verdict
     run:'100', attempt:'1', event:'pull_request'};
   const report = await runSuite();
   Object.assign(report, {checkout:trusted, syntheticFixtureVerdict:'PASS', syntheticFixtureFailures:[]});
+  const titles = [
+    'complete, headers-only, quarantined and worker failure are separate',
+    'scope and time caps cannot be bypassed via public input',
+    'public state distinguishes null, unsupported and read error',
+    'browser contract reads one fixed marker on a blank page',
+    'browser contract distinguishes deadline, page notification and API error',
+    'ELF preflight requires both SHA-256 and one matching GNU Build ID',
+    'process monitor captures actual PID, exit code, close and byte streams',
+    'process monitor preserves a deadline without claiming exit and records observed exit signals separately',
+    'process monitor separates spawn refusal from exit and limits captured streams',
+    'raw record audit rejects contradictory evidence even when reported verdict remains PASS',
+    ...Array.from({length:20}, (_, index) => 'other test ' + (index + 1)),
+  ];
   const raw = {
     'commit-tree-parent.txt': [trusted.head, trusted.tree, trusted.parent, ''].join('\n'),
     'ci-run.txt': [trusted.run, trusted.attempt, trusted.event, trusted.eventSha, ''].join('\n'),
     'checkout.json': JSON.stringify(trusted), 'report.json': JSON.stringify(report),
     'test.stdout': 'TAP version 13\n' +
-      Array.from({length:30}, (_, index) => 'ok ' + (index + 1) + ' - example\n').join('') +
+      titles.map((title, index) => 'ok ' + (index + 1) + ' - ' + title + '\n').join('') +
       '1..30\n# tests 30\n# suites 0\n# pass 30\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 120\n',
     'test.stderr': '', 'test.exit': '0\n', 'entry.stdout': '', 'entry.stderr': '', 'entry.exit':'0\n',
   };
@@ -143,10 +156,25 @@ test('raw record audit rejects contradictory evidence even when reported verdict
   assert.deepEqual(validate({'ci-run.txt':raw['ci-run.txt'].replace('100','200')}), ['CI_RUN_IDENTITY_MISMATCH']);
   assert.deepEqual(validate({'checkout.json':JSON.stringify({...trusted, attempt:'2'})}), ['CHECKOUT_IDENTITY_MISMATCH']);
   assert.deepEqual(validate({'test.stdout':raw['test.stdout'].replace('ok 1', 'not ok 1')}), ['TEST_LOG_OR_EXIT_MISMATCH']);
-  assert.deepEqual(validate({'test.stdout':raw['test.stdout'].replace('ok 30 - example\n', '')
+  assert.deepEqual(validate({'test.stdout':raw['test.stdout'].replace('1..30', 'Bail out! aborted\n1..30')}),
+    ['TEST_LOG_OR_EXIT_MISMATCH']);
+  assert.deepEqual(validate({'test.stdout':raw['test.stdout'].replace(titles[3], 'unrelated test')}),
+    ['TEST_LOG_OR_EXIT_MISMATCH']);
+  assert.deepEqual(validate({'test.stdout':raw['test.stdout'].replace(titles.at(-1), titles.at(-2))}),
+    ['TEST_LOG_OR_EXIT_MISMATCH']);
+  assert.deepEqual(validate({'test.stdout':raw['test.stdout'].replace('ok 30 - other test 20\n', '')
     .replaceAll('30', '29')}), ['TEST_LOG_OR_EXIT_MISMATCH']);
   assert.deepEqual(validate({'entry.stderr':'unexpected output'}), ['ENTRY_LOG_OR_EXIT_MISMATCH']);
   const wrong = structuredClone(report);
   wrong.cases[0].receipts[3].payload.status = 201;
   assert.deepEqual(validate({'report.json': JSON.stringify(wrong)}), ['REPORT_CASE_CONTENT_MISMATCH']);
+  const early = structuredClone(report);
+  const deadline = early.cases.find(row => row.variant === 'deadline');
+  deadline.observationEndMs = deadline.observationBudgetMs - 1;
+  assert.deepEqual(validate({'report.json': JSON.stringify(early)}), ['REPORT_CASE_CONTENT_MISMATCH']);
+  deadline.observationEndMs = -1;
+  assert.deepEqual(validate({'report.json': JSON.stringify(early)}), ['REPORT_CASE_CONTENT_MISMATCH']);
+  const late = structuredClone(report);
+  for (const receipt of late.cases[0].receipts) receipt.receivedMs += late.cases[0].observationBudgetMs;
+  assert.deepEqual(validate({'report.json': JSON.stringify(late)}), ['REPORT_CASE_CONTENT_MISMATCH']);
 });

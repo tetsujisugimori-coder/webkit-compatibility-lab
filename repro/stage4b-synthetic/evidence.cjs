@@ -9,6 +9,18 @@ const digest = b => createHash('sha256').update(b).digest('hex');
 const sha = /^[0-9a-f]{40}$/;
 const positiveNumber = /^[1-9][0-9]*$/;
 const MIN_OFFLINE_TESTS = 30;
+const REQUIRED_TESTS = [
+  'complete, headers-only, quarantined and worker failure are separate',
+  'scope and time caps cannot be bypassed via public input',
+  'public state distinguishes null, unsupported and read error',
+  'browser contract reads one fixed marker on a blank page',
+  'browser contract distinguishes deadline, page notification and API error',
+  'ELF preflight requires both SHA-256 and one matching GNU Build ID',
+  'process monitor captures actual PID, exit code, close and byte streams',
+  'process monitor preserves a deadline without claiming exit and records observed exit signals separately',
+  'process monitor separates spawn refusal from exit and limits captured streams',
+  'raw record audit rejects contradictory evidence even when reported verdict remains PASS',
+];
 const prefix = Object.freeze(['document','snapshot','request','headers']);
 const extended = Object.freeze([...prefix,'body','ready']);
 const expectations = Object.freeze({
@@ -25,6 +37,9 @@ function validateFixtureBatch(report) {
       !/^[0-9a-f-]{36}$/i.test(report.runId) || !isDeepStrictEqual(report.caps,CAPS) ||
       !isDeepStrictEqual(report.real,realStartGate()) || report.attemptsPerVariant !== 1 ||
       !Array.isArray(report.cases) || report.cases.length !== VARIANTS.length) return ['BATCH_IDENTITY_OR_CENSUS'];
+  if (!Object.entries(CAPS).every(([key, limit]) =>
+    Number.isInteger(report.bounds?.[key]) && report.bounds[key] > 0 && report.bounds[key] <= limit))
+    return ['INVALID_OBSERVATION_BOUNDS'];
   const threads = new Set();
   for (const [index, variant] of VARIANTS.entries()) {
     const row = report.cases[index], e = expectations[variant], caseId = 'case-' + (index + 1);
@@ -49,6 +64,11 @@ function validateFixtureBatch(report) {
           (i > 0 && r.receivedMs < row.receipts[i-1].receivedMs))) {
       error('RAW_RECEIPT_CHAIN'); continue;
     }
+    const {observationBudgetMs: budget, observationEndMs: end, elapsedMs: elapsed} = row;
+    if (![budget, end, elapsed].every(Number.isFinite) || budget <= 0 || budget > report.bounds.variantMs ||
+        end < 0 || elapsed < end || (deadline ? end < budget : end >= budget) ||
+        row.receipts.some(r => r.receivedMs >= budget || r.receivedMs > end))
+      error('RAW_OBSERVATION_TIMELINE');
     if (row.receipts.some(({payload:x},i) =>
       x.runId !== report.runId || x.caseId !== (variant === 'malformed' && i === 4 ? 'unrelated' : caseId) ||
       x.frameId !== 'frame-1' || x.documentId !== (variant === 'late-document' && i >= 4 ? 'document-former' : 'document-current') ||
@@ -78,11 +98,13 @@ function commitIdentity() {
 function validateTestLog(output) {
   const lines = output.trimEnd().split('\n');
   const plan = lines.findIndex(line => /^1\.\.[1-9][0-9]*$/.test(line));
-  if (lines[0] !== 'TAP version 13' || plan < 0) return false;
+  if (lines[0] !== 'TAP version 13' || plan < 0 || lines.some(line => /^\s*Bail out!/i.test(line))) return false;
   const count = Number(lines[plan].slice(3));
   const cases = lines.slice(1, plan).filter(line => /^(?:not )?ok\b/.test(line));
+  const titles = new Set(cases.map(line => line.replace(/^(?:not )?ok [0-9]+ - /, '')));
   const footer = lines.slice(plan + 1).filter(line => !line.startsWith('# duration_ms '));
-  return count >= MIN_OFFLINE_TESTS && count === cases.length &&
+  return count >= MIN_OFFLINE_TESTS && count === cases.length && titles.size === count &&
+    REQUIRED_TESTS.every(title => titles.has(title)) &&
     cases.every((line, index) => line.startsWith('ok ' + (index + 1) + ' - ') && !/ # (?:SKIP|TODO)\b/i.test(line)) &&
     isDeepStrictEqual(footer, ['# tests ' + count, '# suites 0', '# pass ' + count,
       '# fail 0', '# cancelled 0', '# skipped 0', '# todo 0']);

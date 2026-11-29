@@ -86,6 +86,7 @@ function validated(options) {
 async function runCase(variant, binding, stopAt, deadlineReason, cleanupMs) {
   const started = performance.now();
   const row = {...binding, variant, attempt: 1, receipts: [], status: 'INCOMPLETE', stop: 'UNOBSERVED',
+    observationBudgetMs: Math.max(0, stopAt - started),
     worker: {threadId: null, exitCode: null, startup: 'UNOBSERVED', onlineObserved: false,
       cleanup: 'NOT_NEEDED', cleanupError: null, error: null},
     stdout: '', stderr: '', streamsEncoding: 'base64', streamsTruncated: false};
@@ -123,18 +124,25 @@ async function runCase(variant, binding, stopAt, deadlineReason, cleanupMs) {
   }
   worker.on('message', message => {
     if (expired) return;
-    if (performance.now() >= stopAt) { stop(deadlineReason); return; }
+    const received = performance.now();
+    if (received >= stopAt) { stop(deadlineReason); return; }
     if (row.receipts.length === LIMIT) { stop('EVENT_LIMIT'); return; }
-    row.receipts.push({hostSeq: row.receipts.length + 1, receivedMs: performance.now() - started, payload: message});
+    row.receipts.push({hostSeq: row.receipts.length + 1, receivedMs: received - started, payload: message});
   });
   worker.once('error', error => { if (receiving) row.worker.error = error.message; });
   const exit = new Promise(resolve => worker.once('exit', code => { if (receiving) row.worker.exitCode = code; resolve(); }));
-  timer = setTimeout(() => stop(deadlineReason), Math.max(0, Math.ceil(stopAt - performance.now())));
+  function watchDeadline() {
+    const remaining = stopAt - performance.now();
+    if (remaining <= 0) stop(deadlineReason);
+    else timer = setTimeout(watchDeadline, Math.ceil(remaining));
+  }
+  watchDeadline();
   try {
     await Promise.race([exit, stopped]);
-    if (!expired && performance.now() >= stopAt) stop(deadlineReason);
+    const ended = performance.now();
+    if (!expired && ended >= stopAt) stop(deadlineReason);
+    row.observationEndMs = ended - started;
   } finally { clearTimeout(timer); }
-  row.observationEndMs = performance.now() - started;
   if (expired && row.worker.exitCode === null) {
     let watchdog;
     try {

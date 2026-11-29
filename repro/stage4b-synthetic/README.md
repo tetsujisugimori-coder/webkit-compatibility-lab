@@ -27,6 +27,6 @@ From the repository root, with directories dedicated to this run:
     TEST_SCRATCH="$PWD/.work/stage4b-checks" node --test --test-reporter=tap repro/r2215-stage4a/observer.test.cjs repro/stage4b-synthetic/*.test.cjs
     node repro/stage4b-synthetic/evidence.cjs synthetic .work/stage4b-synthetic
 
-完全な原票の生成と検査は専用CIの手順を使用します。目録の完全性検査には同一HEADのGitとCIメタデータ、および試験ログ30件以上が必要です。旧原票は当時の書式で扱います。
+完全な原票の生成と検査は専用CIの手順を使用します。目録の完全性検査には同一HEADのGitとCIメタデータが必要です。TAPでは中断、件数、試験名の重複、必須試験名を確認します。観測原票では、受信時刻・観測終了・全体経過の関係と期限を確認します。旧原票は当時の書式で扱います。
 
 The tests cover complete evidence, headers only, missing and foreign identity, old-document events, a synthetic worker error, observation and suite deadlines, fixed case admission, rejected real start, batch rejection of missing or incorrect negative-control evidence, constructor and termination exceptions, and manifest input guards. A partial manifest hashes the files that exist without implying the expected evidence is complete. Synthetic PASS is limited to those contracts.
