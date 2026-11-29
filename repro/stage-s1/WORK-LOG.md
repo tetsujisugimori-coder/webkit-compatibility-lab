@@ -1,0 +1,2 @@
+# 作業ログ 2026-11-30 JST
+実行環境: ChatGPTの接続GitHub APIおよびV8の合成検査。Work Cloud/Local、Codex Cloud/Localの実行は確認されていない。main 251d5eddc272e62335b459575868b61fa09971ee、tree 4bebe719b4f3bdac7567fa9bd47b7d38af771d90、Issue #28を読み、既存4 workflowsのpathsを確認。既存系列のパスを変更しない。作成者の固定期待値23ケースをV8で実行 23/23。取得した候補blobを修正し、V8上の代替test/assertで全ケースを再実行。Nodeテストランナーによる実行・独立審査ではない。正式CIの新設・手動起動なし。新規原ZIPなし。保全・独立追試は未実施。S1実装初回候補、受入HOLD、S2開始NO。実ブラウザは起動していない。
