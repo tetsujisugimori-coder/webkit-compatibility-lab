@@ -41,7 +41,7 @@ test('scope and time caps cannot be bypassed via public input', async () => {
   await assert.rejects(runSuite(['complete','complete']),/unique/);
   await assert.rejects(runSuite(['real']),/generated/);
   await assert.rejects(runSuite(['complete'],{scriptPath:'not-allowed'}),/unknown/);
-  assert.deepEqual(realStartGate(true),{mode:'real',status:'BLOCKED',started:false,reason:'NO_REAL_ADAPTER',acceptance:'NOT_TESTED'});
+  assert.deepEqual(realStartGate(true),{mode:'real',status:'BLOCKED',started:false,reason:'NO_APPROVED_REAL_RUNNER',acceptance:'NOT_TESTED'});
 });
 test('same timestamps and request ID cannot join different identities', () => {
   const bind = {runId:'run', caseId:'case'};

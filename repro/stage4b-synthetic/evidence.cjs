@@ -4,8 +4,11 @@ const {lstatSync, readdirSync, readFileSync, writeFileSync} = require('node:fs')
 const {resolve, join} = require('node:path');
 const {execFileSync} = require('node:child_process');
 const {isDeepStrictEqual} = require('node:util');
-const {CAPS, VARIANTS, correlate, realStartGate, runSuite} = require('./coordinator.cjs');
+const {CAPS, DEFAULTS, VARIANTS, correlate, realStartGate, runSuite} = require('./coordinator.cjs');
 const digest = b => createHash('sha256').update(b).digest('hex');
+const sha = /^[0-9a-f]{40}$/;
+const positiveNumber = /^[1-9][0-9]*$/;
+const MIN_OFFLINE_TESTS = 30;
 const prefix = Object.freeze(['document','snapshot','request','headers']);
 const extended = Object.freeze([...prefix,'body','ready']);
 const expectations = Object.freeze({
@@ -65,46 +68,84 @@ function assertDirectory(root) {
   if (!lstatSync(root).isDirectory()) throw new Error('expected private evidence directory');
 }
 function commitIdentity() {
-  const git = ref => execFileSync('git', ['rev-parse', ref], {
+  const [head, tree, parent] = execFileSync('git', ['show', '-s', '--format=%H%n%T%n%P', 'HEAD'], {
     encoding:'utf8', timeout:3000, stdio:['ignore','pipe','pipe'],
-  }).trim();
-  return {head:git('HEAD'), tree:git('HEAD^{tree}'), eventSha:process.env.GITHUB_SHA ?? null,
-    run:process.env.GITHUB_RUN_ID ?? null, attempt:process.env.GITHUB_RUN_ATTEMPT ?? null};
+  }).trimEnd().split('\n');
+  return {head, tree, parent, eventSha:process.env.GITHUB_SHA ?? null,
+    run:process.env.GITHUB_RUN_ID ?? null, attempt:process.env.GITHUB_RUN_ATTEMPT ?? null,
+    event:process.env.GITHUB_EVENT_NAME ?? null};
+}
+function validateTestLog(output) {
+  const lines = output.trimEnd().split('\n');
+  const plan = lines.findIndex(line => /^1\.\.[1-9][0-9]*$/.test(line));
+  if (lines[0] !== 'TAP version 13' || plan < 0) return false;
+  const count = Number(lines[plan].slice(3));
+  const cases = lines.slice(1, plan).filter(line => /^(?:not )?ok\b/.test(line));
+  const footer = lines.slice(plan + 1).filter(line => !line.startsWith('# duration_ms '));
+  return count >= MIN_OFFLINE_TESTS && count === cases.length &&
+    cases.every((line, index) => line.startsWith('ok ' + (index + 1) + ' - ') && !/ # (?:SKIP|TODO)\b/i.test(line)) &&
+    isDeepStrictEqual(footer, ['# tests ' + count, '# suites 0', '# pass ' + count,
+      '# fail 0', '# cancelled 0', '# skipped 0', '# todo 0']);
+}
+function validateEvidenceRecords(raw, trusted) {
+  const failures = [];
+  if (![trusted?.head, trusted?.tree, trusted?.parent, trusted?.eventSha].every(v => typeof v === 'string' && sha.test(v)) ||
+      ![trusted.run, trusted.attempt].every(v => typeof v === 'string' && positiveNumber.test(v)) ||
+      trusted.event !== 'pull_request') return ['TRUSTED_CHECKOUT_OR_CI_IDENTITY'];
+  if (raw('commit-tree-parent.txt') !== [trusted.head, trusted.tree, trusted.parent, ''].join('\n'))
+    failures.push('GIT_IDENTITY_MISMATCH');
+  if (raw('ci-run.txt') !== [trusted.run, trusted.attempt, trusted.event, trusted.eventSha, ''].join('\n'))
+    failures.push('CI_RUN_IDENTITY_MISMATCH');
+  try {
+    if (!isDeepStrictEqual(JSON.parse(raw('checkout.json')), trusted)) failures.push('CHECKOUT_IDENTITY_MISMATCH');
+  } catch { failures.push('INVALID_CHECKOUT_JSON'); }
+  if (raw('test.exit') !== '0\n' || raw('test.stderr') !== '' || !validateTestLog(raw('test.stdout')))
+    failures.push('TEST_LOG_OR_EXIT_MISMATCH');
+  if (['entry.stdout', 'entry.stderr'].some(name => raw(name) !== '') || raw('entry.exit') !== '0\n')
+    failures.push('ENTRY_LOG_OR_EXIT_MISMATCH');
+  try {
+    const report = JSON.parse(raw('report.json'));
+    if (!isDeepStrictEqual(report?.checkout, trusted)) failures.push('REPORT_CHECKOUT_MISMATCH');
+    if (!isDeepStrictEqual(report?.bounds, DEFAULTS) ||
+        report?.syntheticFixtureVerdict !== 'PASS' || !isDeepStrictEqual(report?.syntheticFixtureFailures, []) ||
+        validateFixtureBatch(report).length !== 0) failures.push('REPORT_CASE_CONTENT_MISMATCH');
+  } catch { failures.push('INVALID_REPORT_JSON_OR_CONTENT'); }
+  return failures;
 }
 function manifest(root) {
   assertDirectory(root);
   const names = readdirSync(root).sort();
   if (names.includes('manifest.json')) throw new Error('previous manifest must remain unchanged');
-  const files = Object.fromEntries(names.map(name => {
+  const bytesByName = new Map(names.map(name => {
     if (!/^[a-zA-Z0-9_.-]+$/.test(name)) throw new Error('unexpected evidence name');
     const file = join(root,name);
     if (!lstatSync(file).isFile()) throw new Error('evidence entry is not a regular file');
-    const bytes = readFileSync(file);
-    return [name, {size:bytes.length, sha256:digest(bytes)}];
+    return [name, readFileSync(file)];
   }));
-  let evidenceState = 'PARTIAL';
-  const required = ['commit-tree-parent.txt','checkout.json','test.stdout','test.stderr','test.exit',
+  const files = Object.fromEntries([...bytesByName].map(([name, bytes]) =>
+    [name, {size:bytes.length, sha256:digest(bytes)}]));
+  const required = ['commit-tree-parent.txt','ci-run.txt','checkout.json','test.stdout','test.stderr','test.exit',
     'entry.stdout','entry.stderr','entry.exit','report.json'];
-  if (required.every(name=>Object.hasOwn(files,name))) {
+  let consistencyErrors = required.filter(name => !bytesByName.has(name)).map(name => 'MISSING:' + name);
+  if (consistencyErrors.length === 0) {
     try {
-      const raw = name => readFileSync(join(root,name),'utf8');
-      const report = JSON.parse(raw('report.json'));
-      const [head, tree, parent, ...extra] = raw('commit-tree-parent.txt').trimEnd().split('\n');
-      if (!extra.length && [head,tree,parent].every(v => /^[0-9a-f]{40}$/.test(v)) &&
-          report.checkout?.head === head && report.checkout?.tree === tree &&
-          raw('test.exit').trim() === '0' && raw('entry.exit').trim() === '0' &&
-          report.syntheticFixtureVerdict === 'PASS' && validateFixtureBatch(report).length === 0) {
-        evidenceState = 'EXPECTED_SYNTHETIC_RECORDS';
-      }
+      consistencyErrors = validateEvidenceRecords(name => bytesByName.get(name).toString('utf8'), commitIdentity());
     } catch {
-      // Keep the inventory for failed/partial evidence; hashing is not acceptance.
+      consistencyErrors = ['TRUSTED_CHECKOUT_UNAVAILABLE'];
     }
   }
-  write(join(root,'manifest.json'), {schema:1, scope:'synthetic only', evidenceState, inventoryOnly:true, files});
+  const consistent = consistencyErrors.length === 0;
+  const evidenceState = consistent ? 'EXPECTED_SYNTHETIC_RECORDS' : 'PARTIAL';
+  write(join(root,'manifest.json'), {schema:2, scope:'offline checks only', evidenceState, inventoryOnly:true,
+    contentConsistency: consistent ? 'PASS' : 'FAIL', consistencyErrors, files});
+  return consistent;
 }
 async function run(mode, root) {
   assertDirectory(root);
-  if (mode === 'manifest') return manifest(root);
+  if (mode === 'manifest') {
+    if (!manifest(root)) process.exitCode = 1;
+    return;
+  }
   if (!['synthetic','real'].includes(mode)) throw new Error('unexpected run mode');
   const identity = commitIdentity();
   write(join(root,'checkout.json'), identity);
@@ -125,4 +166,4 @@ if (require.main === module) {
   if (!directory || extra.length !== 0) throw new Error('expected mode and dedicated output directory');
   run(mode, resolve(directory)).catch(error => { console.error(error); process.exitCode = 1; });
 }
-module.exports = {manifest, validateFixtureBatch};
+module.exports = {manifest, validateFixtureBatch, validateEvidenceRecords};

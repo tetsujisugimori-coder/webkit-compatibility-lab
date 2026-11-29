@@ -14,7 +14,7 @@ const STREAM_LIMIT = 65536;
 const id = x => typeof x === 'string' && /^[a-zA-Z0-9-]{1,80}$/.test(x);
 
 function realStartGate() {
-  return {mode: 'real', status: 'BLOCKED', started: false, reason: 'NO_REAL_ADAPTER',
+  return {mode: 'real', status: 'BLOCKED', started: false, reason: 'NO_APPROVED_REAL_RUNNER',
     acceptance: 'NOT_TESTED'};
 }
 
@@ -200,4 +200,4 @@ async function runSuite(variants = VARIANTS, options = {}) {
   report.finishedAt = new Date().toISOString();
   return report;
 }
-module.exports = {CAPS, VARIANTS, runSuite, correlate, realStartGate};
+module.exports = {CAPS, DEFAULTS, VARIANTS, runSuite, correlate, realStartGate};
