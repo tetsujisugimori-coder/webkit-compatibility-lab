@@ -2,7 +2,7 @@
 
 本CIの対象はStage S1のNode判定器とHTML模擬試験。同一リポジトリから `main` に向けたPRが `synchronize` し、PR全体の差分に対象パスが含まれるときに1ジョブを実行する。Draftでも実行できる。統合後は対象パスを含む `main` のpushで同じジョブを1回実行する。他のブランチのpush、Draft解除、手動dispatchは起動条件に含めない。Node.js 24.22.3、ubuntu-24.04の標準ランナーを使う。
 
-PRイベントが指すhead SHAをcheckoutし、現在のHEADとの一致を検査する。統合後はpushのSHAを使う。イベントSHA、workflow SHA、実行HEAD、tree、run ID、attempt、jobキーを記録する。GitHubの数値job IDは、回収時にrun/attemptのジョブ一覧と照合する。
+PRイベントが指すhead SHAをcheckoutし、現在のHEADとの一致を検査する。統合後はpushのSHAを使う。イベントSHA、workflow SHA、実行HEAD、tree、コミットオブジェクトの親SHA、run ID、attempt、jobキーを記録する。GitHubの数値job IDは、回収時にrun/attemptのジョブ一覧と照合する。
 
 1ジョブの上限は5分。試験プロセスには60秒でTERMを送り、終了しなければ5秒後にKILLを送る。フレームワーク試験ステップの上限は2分。失敗と期限超過は非ゼロの終了値を残し、再試行なしで証拠回収へ進む。同じPRの進行中のrunへ新しいpushが自動取消をかける設定は使わない。
 

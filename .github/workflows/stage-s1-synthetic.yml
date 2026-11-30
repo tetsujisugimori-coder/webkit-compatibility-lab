@@ -59,7 +59,12 @@ jobs:
       - name: Verify source identity
         id: source
         run: |
-          git show -s --format='head=%H%ntree=%T%nparents=%P' HEAD > "$RUNNER_TEMP/stage-s1-synthetic/source.txt"
+          {
+            git show -s --format='head=%H%ntree=%T' HEAD
+            # Read the stored parent headers even when checkout has depth 1.
+            printf 'parents='
+            git cat-file commit HEAD | sed -n '1,/^$/{s/^parent //p;}' | paste -sd ' ' -
+          } > "$RUNNER_TEMP/stage-s1-synthetic/source.txt"
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
 
       - name: Set up the fixed Node.js version
