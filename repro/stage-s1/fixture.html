@@ -51,7 +51,15 @@ function go(target) {
   snapshot();
   pending.set(g,setTimeout(()=>{pending.delete(g);apply(g,target,fault);},delay));
 }
-window.addEventListener("hashchange",()=>emit("event",{name:"hashchange",hash:location.hash}));
+window.addEventListener("hashchange", event => {
+  emit("event", {
+    name: "hashchange",
+    oldURL: event.oldURL,
+    newURL: event.newURL,
+    hash: new URL(event.newURL).hash,
+    currentHash: location.hash,
+  });
+});
 document.addEventListener("DOMContentLoaded",()=>emit("event",{name:"DOMContentLoaded"}));
 window.addEventListener("load",()=>emit("event",{name:"load"}));
 by("a").onclick=()=>go("A");by("b").onclick=()=>go("B");
