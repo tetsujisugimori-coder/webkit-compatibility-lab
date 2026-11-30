@@ -22,6 +22,7 @@ function classify(spec, records) {
   let superseded = false;
   let observedSnapshot = false;
   const documentLifecycle = new Map();
+  const transitionTargets = new Map([[generation, target]]);
 
   for (const r of records) {
     if (!r || r.seq !== seq + 1 || !Number.isFinite(r.t) ||
@@ -48,8 +49,34 @@ function classify(spec, records) {
       if (r.name === "transition-start") {
         if (!Number.isSafeInteger(r.generation) || r.generation < 1) {
           gap = true;
-        } else if (r.generation > generation) {
-          superseded = true;
+          continue;
+        }
+        if (r.generation > generation) superseded = true;
+        if ("target" in r) {
+          const earlierTarget = transitionTargets.get(r.generation);
+          if (typeof r.target !== "string" || !r.target ||
+              (earlierTarget !== undefined && earlierTarget !== r.target)) {
+            gap = true;
+          } else {
+            transitionTargets.set(r.generation, r.target);
+          }
+        }
+      }
+      if (mode === "document" && ["DOMContentLoaded", "load"].includes(r.name)) {
+        if (typeof r.document !== "string" || !r.document) {
+          gap = true;
+        } else if (r.document !== initialDocument) {
+          const earlier = documentLifecycle.get(r.document);
+          const loadEvent = r.name === "load";
+          if (earlier?.loadEvent && !loadEvent) {
+            gap = true;
+          } else {
+            documentLifecycle.set(r.document, {
+              domContentLoaded: true,
+              load: loadEvent || earlier?.load === true,
+              loadEvent,
+            });
+          }
         }
       }
       continue;
@@ -76,7 +103,7 @@ function classify(spec, records) {
         gap = true;
         continue;
       }
-      documentLifecycle.set(r.document, { domContentLoaded, load });
+      documentLifecycle.set(r.document, { domContentLoaded, load, loadEvent: earlier?.loadEvent === true });
     }
     observedSnapshot = true;
 

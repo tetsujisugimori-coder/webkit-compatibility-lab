@@ -132,3 +132,47 @@ test("S1 interacting observation controls", async t => {
     await t.test(name, () => assert.equal(classify(contract, trace).status, expected));
   }
 });
+
+const lifecycleEvent = (seq, t, name, document = "d2") => ({
+  kind: "event", seq, t, name, document,
+});
+const transition = (seq, t, generation, target) => ({
+  kind: "event", seq, t, name: "transition-start", generation, target,
+});
+
+const reviewFollowupCases = [
+  ["DOMContentLoaded record contradicts a later snapshot in that document", documentMode, [
+    lifecycleEvent(1, 6, "DOMContentLoaded"),
+    fresh(2, 12, { domContentLoaded: false, load: false }), fresh(3, 19),
+  ], "UNKNOWN"],
+  ["load record contradicts a later snapshot before the deadline", documentMode, [
+    lifecycleEvent(1, 5, "load"), fresh(2, 15, { load: false }), end(3),
+  ], "UNKNOWN"],
+  ["reversed explicit lifecycle events", documentMode, [
+    lifecycleEvent(1, 5, "load"), lifecycleEvent(2, 10, "DOMContentLoaded"), fresh(3, 20),
+  ], "UNKNOWN"],
+  ["lifecycle event has no document provenance", documentMode, [
+    { kind: "event", name: "load", seq: 1, t: 5 }, fresh(2, 10),
+  ], "UNKNOWN"],
+  ["old lifecycle evidence does not taint a new document", documentMode, [
+    lifecycleEvent(1, 5, "load", "d1"), fresh(2, 10, { domContentLoaded: false, load: false }),
+    lifecycleEvent(3, 20, "DOMContentLoaded"), lifecycleEvent(4, 30, "load"), fresh(5, 40),
+  ], "PASS"],
+  ["a seeded lifecycle snapshot preserves readiness through an explicit DOMContentLoaded record", documentMode, [
+    fresh(1, 5, { visible: { ...observation(), ok: false } }),
+    lifecycleEvent(2, 10, "DOMContentLoaded"), fresh(3, 20),
+  ], "PASS"],
+  ["same generation names different targets before a ready snapshot", hash, [
+    transition(1, 5, 2, "A"), transition(2, 6, 2, "B"), snapshot(3, 15), end(4),
+  ], "UNKNOWN"],
+  ["different targets on different generations and the expected target ready", hash, [
+    transition(1, 5, 1, "A"), transition(2, 6, 2, "B"), snapshot(3, 15),
+  ], "PASS"],
+];
+
+test("S1 independent re-review sequence controls", async t => {
+  assert.equal(reviewFollowupCases.length, 8);
+  for (const [name, contract, trace, expected] of reviewFollowupCases) {
+    await t.test(name, () => assert.equal(classify(contract, trace).status, expected));
+  }
+});
