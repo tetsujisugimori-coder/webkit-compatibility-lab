@@ -1,0 +1,141 @@
+name: Stage S1 synthetic verification
+
+on:
+  pull_request:
+    types: [synchronize]
+    branches: [main]
+    paths:
+      - 'repro/stage-s1/**'
+      - '.github/workflows/stage-s1-synthetic.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'repro/stage-s1/**'
+      - '.github/workflows/stage-s1-synthetic.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage-s1-synthetic-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  synthetic:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+    steps:
+      - name: Open the evidence directory
+        id: init
+        run: |
+          evidence="$RUNNER_TEMP/stage-s1-synthetic"
+          mkdir -- "$evidence"
+          {
+            printf 'repository=%s\n' "$GITHUB_REPOSITORY"
+            printf 'ref=%s\n' "$GITHUB_REF"
+            printf 'event=%s\n' "$GITHUB_EVENT_NAME"
+            printf 'workflow_ref=%s\n' "$GITHUB_WORKFLOW_REF"
+            printf 'workflow_sha=%s\n' "$GITHUB_WORKFLOW_SHA"
+            printf 'event_sha=%s\n' "$GITHUB_SHA"
+            printf 'expected_checkout=%s\n' "$EXPECTED_SHA"
+            printf 'run_id=%s\nrun_attempt=%s\njob_key=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB"
+            printf 'started_utc=%s\n' "$(date -u +%FT%TZ)"
+          } > "$evidence/run.txt"
+
+      - name: Check out the fixed source
+        id: checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.EXPECTED_SHA }}
+          persist-credentials: false
+
+      - name: Verify source identity
+        id: source
+        run: |
+          {
+            git show -s --format='head=%H%ntree=%T' HEAD
+            # Read the stored parent headers even when checkout has depth 1.
+            printf 'parents='
+            git cat-file commit HEAD | sed -n '1,/^$/{s/^parent //p;}' | paste -sd ' ' -
+          } > "$RUNNER_TEMP/stage-s1-synthetic/source.txt"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+
+      - name: Set up the fixed Node.js version
+        id: node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+
+      - name: Run Stage S1 synthetic cases
+        id: tests
+        timeout-minutes: 2
+        run: |
+          evidence="$RUNNER_TEMP/stage-s1-synthetic"
+          command=(node --test --test-reporter=tap repro/stage-s1/verdict.test.cjs repro/stage-s1/fixture.test.cjs)
+          {
+            printf 'os=%s\narch=%s\n' "$RUNNER_OS" "$RUNNER_ARCH"
+            sed -n '/^PRETTY_NAME=/p' /etc/os-release
+            printf 'node=%s\n' "$(node --version)"
+            printf 'test_started_utc=%s\n' "$(date -u +%FT%TZ)"
+            printf 'command='
+            printf '%q ' timeout --kill-after=5s 60s "${command[@]}"
+            printf '\n'
+          } > "$evidence/test-environment.txt"
+
+          status=0
+          timeout --kill-after=5s 60s "${command[@]}" > "$evidence/test.stdout.tap" 2> "$evidence/test.stderr.log" || status=$?
+          printf '%s\n' "$status" > "$evidence/test.exit"
+          printf 'test_ended_utc=%s\n' "$(date -u +%FT%TZ)" >> "$evidence/test-environment.txt"
+          cat -- "$evidence/test.stdout.tap"
+          cat -- "$evidence/test.stderr.log" >&2
+          exit "$status"
+
+      - name: Record outcomes and hash captured evidence
+        id: inventory
+        if: ${{ !cancelled() && steps.init.outcome == 'success' }}
+        timeout-minutes: 1
+        env:
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          SOURCE_OUTCOME: ${{ steps.source.outcome }}
+          NODE_OUTCOME: ${{ steps.node.outcome }}
+          TEST_OUTCOME: ${{ steps.tests.outcome }}
+        run: |
+          cd -- "$RUNNER_TEMP/stage-s1-synthetic"
+          {
+            printf 'checkout=%s\nsource=%s\nnode=%s\ntests=%s\n' "$CHECKOUT_OUTCOME" "$SOURCE_OUTCOME" "$NODE_OUTCOME" "$TEST_OUTCOME"
+            printf 'collected_utc=%s\n' "$(date -u +%FT%TZ)"
+          } > steps.txt
+          expected=(run.txt steps.txt source.txt test-environment.txt test.stdout.tap test.stderr.log test.exit)
+          captured=()
+          missing=0
+          for file in "${expected[@]}"; do
+            if [[ -f "$file" ]]; then
+              captured+=("$file")
+            else
+              printf 'missing=%s\n' "$file" >> steps.txt
+              missing=1
+            fi
+          done
+          sha256sum -- "${captured[@]}" > SHA256SUMS
+          if [[ "$TEST_OUTCOME" == success ]]; then
+            test "$missing" -eq 0
+            test "$(cat test.exit)" = 0
+          fi
+
+      - name: Upload the synthetic evidence
+        if: ${{ !cancelled() && steps.init.outcome == 'success' }}
+        timeout-minutes: 1
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: stage-s1-synthetic-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/stage-s1-synthetic/
+          retention-days: 7
+          if-no-files-found: error

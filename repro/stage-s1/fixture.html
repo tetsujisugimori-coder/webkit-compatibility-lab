@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="ja"><meta charset="utf-8"><title>Stage S1 fixture</title>
+<h1>画面状態同期・合成フィクスチャ</h1>
+<label>遅延ms <input id="delay" type="number" min="0" max="1000" value="80"></label>
+<label>故障 <select id="fault"><option>normal</option><option>wrong-target</option><option>suppress</option><option>stale</option></select></label>
+<button id="a">Aへ</button><button id="b">Bへ</button>
+<output id="selected">A</output>
+<details id="A" open><summary>A</summary><p>Article A</p></details>
+<details id="B"><summary>B</summary><p>Article B</p></details>
+<pre id="trace"></pre>
+<script>
+"use strict";
+const by=id=>document.getElementById(id);
+const doc=crypto.randomUUID?crypto.randomUUID():String(performance.timeOrigin);
+let generation=0, seq=0, selectedGeneration=0, detailGeneration=0, active="A";
+let urlGeneration=0, pending=new Map();
+const records=[];
+function emit(kind, extra={}) {
+  records.push({kind,seq:++seq,t:performance.now(),document:doc,...extra});
+  by("trace").textContent=JSON.stringify(records,null,2);
+}
+function snapshot() {
+  const target=location.hash.slice(1), open=["A","B"].filter(id=>by(id).open);
+  const rendered=open.length===1?open[0]:"";
+  const content=rendered?by(rendered).querySelector("p"):null;
+  const visible=!!content&&content.getClientRects().length>0&&getComputedStyle(content).visibility==="visible";
+  emit("snapshot",{url:{generation:urlGeneration,target,ok:!!target},
+    selection:{generation:selectedGeneration,target:by("selected").textContent,ok:true},
+    details:{generation:detailGeneration,target:rendered,ok:open.length===1},
+    visible:{generation:detailGeneration,target:rendered,ok:visible}});
+}
+function apply(g,target,fault) {
+  if(g!==generation&&fault!=="stale"){emit("event",{name:"stale-discarded",generation:g,target});return;}
+  by("selected").textContent=target;selectedGeneration=g;
+  if(fault!=="suppress"){
+    const shown=fault==="wrong-target"?(target==="A"?"B":"A"):target;
+    for(const id of ["A","B"])by(id).open=id===shown;
+    detailGeneration=g;
+  }
+  emit("event",{name:"application-updated",generation:g,target});
+  snapshot();
+  requestAnimationFrame(()=>emit("event",{name:"render-opportunity",generation:g,target}));
+}
+function go(target) {
+  const g=++generation, fault=by("fault").value;
+  const delay=Math.min(1000,Math.max(0,Number(by("delay").value)||0));
+  active=target;urlGeneration=g;
+  const same=location.hash==="#"+target;
+  emit("event",{name:"transition-start",generation:g,target,mode:"hash",same});
+  if(!same) location.hash=target;
+  snapshot();
+  pending.set(g,setTimeout(()=>{pending.delete(g);apply(g,target,fault);},delay));
+}
+window.addEventListener("hashchange", event => {
+  emit("event", {
+    name: "hashchange",
+    oldURL: event.oldURL,
+    newURL: event.newURL,
+    hash: new URL(event.newURL).hash,
+    currentHash: location.hash,
+  });
+});
+document.addEventListener("DOMContentLoaded",()=>emit("event",{name:"DOMContentLoaded"}));
+window.addEventListener("load",()=>emit("event",{name:"load"}));
+by("a").onclick=()=>go("A");by("b").onclick=()=>go("B");
+window.stageS1={records,snapshot,go};
+</script></html>
