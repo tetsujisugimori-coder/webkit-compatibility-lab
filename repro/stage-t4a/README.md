@@ -35,6 +35,20 @@ Linuxのガードは子プロセスの回収を引き受けるカーネル機能
 
 監督プロセスはワーカーの通知を受信順に同期保存し、stdoutとstderrも別々に保存する。ワーカーには同期済みの準備通知を返す。外部取消とIPC切断の対照はPARTIALになる。監督プロセスの途絶対照では、ガードが所有する監督プロセスに終了を指示し、ガードの原票と監督原票の保存済み部分を確認する。正常終了時の `ON_TIME` は従来どおり通知の発生順の判定で、別に同一監督時計で測った受信差分を `closeReceiveNs` に保存する。250 msは今回検証する候補の期限で、正式CIや別負荷条件での採用判断には追加の根拠が要る。
 
+## 環境指紋の読み取りと比較
+
+指紋のスキーマ3は Ubuntu ユーザー空間の版・パッケージアーキテクチャとホストカーネルの版・アーキテクチャを個別に保存する。Node.js、配布npm、Playwright、Chromium Headless ShellとWebKitの配布版・revision、実行ファイルのSHA-256、dpkgのバージョン・状態・監査出力・未完了一覧も記録する。取得不能な項目は比較で `UNKNOWN` とする。設定値の `null` は明示的な未設定。フィールドの欠落とは区別する。
+
+```sh
+node "$lab/environment.cjs" "$evidence/local.json"
+node "$lab/environment.cjs" --compare-local "$evidence/local.json" "$evidence/reference.json"
+node "$lab/environment.cjs" --compare-ci "$evidence/local.json" "$evidence/ci-reference.json"
+```
+
+`identity` は比較対象フィールドの一致状態を示す。`equivalence` は、その範囲で一致が確認でき、両者で依存設定が完了した場合に `PASS` となる。既知の相違は `FAIL`、一部の一致・依存設定未完了は `PARTIAL`、比較根拠がない場合は `UNKNOWN`。同じ未完了状態を含む承認済みのローカル対照は、既存の起動方式で同じ環境を固定できる。スキーマ2の既存承認はローカル起動前照合で従来の記録項目に適用し、比較用の新規記録にはスキーマ3を使用する。
+
+正式CI比較には、既存の正式Runに由来するスキーマ3の参照値を使用する。参照側に `scope: FORMAL_CI_REFERENCE` と `source` の `repository`、数値文字列の `runId`・`jobId` を記録する。runnerのイメージと版、agent、provisioner、両エンジンの既存ELF計測を比較する。指紋採取のファイル引数に Chromium、WebKit の既存ランタイム参照JSONをこの順で続けると、両エンジンの既存計測記録も添えられる。比較コマンドは添付したELF計測も比較する。起動前照合の対象は起動前に取得できる指紋で、実行中のELFには既存の実行時照合を使用する。参照JSONの来歴と採取時点を実行記録に残す。比較コマンドからブラウザは起動しない。正式CIの原票が不足していれば、分かる項目ごとの結果を残す。判定範囲は記録済みフィールドであり、VM負荷や全時点のロード状態は別途検証が必要。
+
 ## Actions Reliability Lab との観測試作
 
 Actions Reliability Labの [R6-A 固定版](https://github.com/tetsujisugimori-coder/github-actions-reliability-lab/tree/cac3f45388880ef3bb84afe4507c47efa1f149b1/supplement/r6a) を取得し、コアを変更せずに既存原票を再生する。

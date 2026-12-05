@@ -6,12 +6,9 @@ const path = require('node:path');
 const {createHash} = require('node:crypto');
 const {execFileSync, spawnSync} = require('node:child_process');
 
-const expected = {node: 'v24.22.3', playwright: '1.58.2', webkit: '2248', chromium: '1208'};
-const configKeys = [
-  'PLAYWRIGHT_BROWSERS_PATH', 'LD_LIBRARY_PATH', 'LD_PRELOAD', 'LANG', 'LC_ALL', 'TZ', 'DISPLAY',
-  'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'XDG_DATA_DIRS', 'HOME', 'GIO_EXTRA_MODULES',
-  'GST_PLUGIN_PATH', 'GST_PLUGIN_SYSTEM_PATH',
-];
+const {isDeepStrictEqual} = require('node:util');
+const {compareFingerprints, configKeys, dependencyState, expected} = require('./environment-fingerprint.cjs');
+
 const inventoryCommand = {encoding: 'utf8', env: {PATH: '/usr/bin:/bin', LC_ALL: 'C'}};
 const browserExecutables = {
   chromium: {
@@ -37,45 +34,15 @@ const shaFile = (filename) => {
   } finally { fs.closeSync(fd); }
 };
 
-function dependencyState(inventory, audit) {
-  const packages = inventory.trimEnd().split('\n').map((row) => {
-    const [name, version, status, ...extra] = row.split('\t');
-    if (!name || !version || extra.length || !/^(unknown|install|hold|deinstall|purge) (ok|reinstreq) (not-installed|config-files|half-installed|unpacked|half-configured|triggers-awaited|triggers-pending|installed)$/.test(status ?? '')) {
-      throw new Error('invalid dpkg inventory row');
-    }
-    return {name, version, status};
-  });
-  if (new Set(packages.map(({name}) => name)).size !== packages.length) {
-    throw new Error('duplicate dpkg inventory entry');
-  }
-  packages.sort((a, b) => a.name < b.name ? -1 : Number(a.name !== b.name));
-  const incomplete = packages.filter(({status}) => !/^\S+ ok installed$|^(unknown|deinstall|purge) ok (config-files|not-installed)$/.test(status));
-  return {state: incomplete.length || audit.trim() ? 'INCOMPLETE' : 'COMPLETE', incomplete, audit, packages};
+function releaseValue(release, key) {
+  const match = release?.match(new RegExp('^' + key + '=(.*)$', 'm'));
+  return match?.[1].replace(/^"(.*)"$/, '$1') || null;
 }
 
-function baseline() {
-  if (process.platform !== 'linux' || process.arch !== 'x64') throw new Error('Ubuntu 24.04 x64 required');
-  const release = fs.readFileSync('/etc/os-release', 'utf8');
-  if (!/^ID=ubuntu$/m.test(release) || !/^VERSION_ID="?24\.04"?$/m.test(release)) {
-    throw new Error('Ubuntu 24.04 x64 required');
-  }
-  if (process.version !== expected.node) throw new Error('Node.js version mismatch');
-  for (const key of ['NODE_OPTIONS', 'NODE_PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'PLAYWRIGHT_HOST_PLATFORM_OVERRIDE', 'PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS']) {
-    if (process.env[key]) throw new Error('unsupported inherited setting: ' + key);
-  }
-  const metadata = require('playwright-core/package.json');
-  const root = path.dirname(require.resolve('playwright-core/package.json'));
-  const versions = require(path.join(root, 'browsers.json')).browsers;
-  if (metadata.version !== expected.playwright || versions.find((row) => row.name === 'webkit')?.revision !== expected.webkit ||
-      versions.find((row) => row.name === 'chromium-headless-shell')?.revision !== expected.chromium) {
-    throw new Error('Playwright distribution mismatch');
-  }
-  const browsersPath = process.env.PLAYWRIGHT_BROWSERS_PATH;
-  if (!browsersPath || !path.isAbsolute(browsersPath)) throw new Error('explicit absolute browser cache required');
-  const packages = execFileSync('/usr/bin/dpkg-query', ['-W', '-f=${binary:Package}\t${Version}\t${Status}\n'], inventoryCommand);
-  const audit = execFileSync('/usr/bin/dpkg', ['--audit'], inventoryCommand);
+function browserInventory(root, browsersPath) {
   const browserFiles = [];
-  const inputs = [['playwright-core', root], ...['chromium_headless_shell-1208', 'webkit-2248'].map((name) => [name, path.join(browsersPath, name)])];
+  const inputs = [['playwright-core', root], ...['chromium_headless_shell-1208', 'webkit-2248']
+    .map((name) => [name, path.join(browsersPath, name)])];
   for (const [name, directory] of inputs) {
     const entries = fs.readdirSync(directory, {recursive: true}).sort();
     for (const relative of entries) {
@@ -90,14 +57,114 @@ function baseline() {
     }
     if (!browserFiles.some(([engine]) => engine === name)) throw new Error('empty browser cache');
   }
-  return {
-    schema: 2, scope: 'LOCAL_CONTROL', formalCiEquivalence: 'UNKNOWN',
-    expected, release, kernel: {type: os.type(), release: os.release(), version: os.version(), arch: os.arch()},
-    nodeSha256: shaFile(process.execPath),
-    dependencies: dependencyState(packages, audit),
-    browserInventorySha256: sha(JSON.stringify(browserFiles)),
-    config: Object.fromEntries(configKeys.map((key) => [key, process.env[key] ?? null])),
+  return sha(JSON.stringify(browserFiles));
+}
+
+const jsonFile = (filename) => JSON.parse(fs.readFileSync(filename, 'utf8'));
+
+function collectFingerprint() {
+  const readErrors = {};
+  const probe = (name, read) => {
+    try { return read(); }
+    catch (error) { readErrors[name] = error.code ?? error.message; return null; }
   };
+  const release = probe('release', () => fs.readFileSync('/etc/os-release', 'utf8'));
+  const root = probe('playwright', () => path.dirname(require.resolve('playwright-core/package.json')));
+  const metadata = root && probe('playwrightVersion', () => jsonFile(path.join(root, 'package.json')));
+  const versions = root && probe('browserVersions', () => jsonFile(path.join(root, 'browsers.json')).browsers);
+  const browser = (name) => {
+    const row = Array.isArray(versions) ? versions.find((item) => item?.name === name) : null;
+    return {version: row?.browserVersion ?? null, revision: row?.revision ?? null};
+  };
+  const browsersPath = process.env.PLAYWRIGHT_BROWSERS_PATH;
+  const explicitCache = browsersPath && path.isAbsolute(browsersPath);
+  const packages = probe('dpkgInventory', () => execFileSync('/usr/bin/dpkg-query',
+    ['-W', '-f=${binary:Package}\t${Version}\t${Status}\n'], inventoryCommand));
+  const audit = probe('dpkgAudit', () => {
+    const result = spawnSync('/usr/bin/dpkg', ['--audit'], inventoryCommand);
+    if (result.error || result.status !== 0 || result.stderr?.trim()) {
+      throw result.error ?? new Error('dpkg audit could not be verified');
+    }
+    return result.stdout;
+  });
+  const dependencies = packages === null ? null : probe('dependencies', () => dependencyState(packages, audit ?? ''));
+  if (dependencies && audit === null) {
+    dependencies.audit = null;
+    if (dependencies.state === 'COMPLETE') dependencies.state = 'UNKNOWN';
+  }
+  return {
+    schema: 3, scope: 'LOCAL_CONTROL', formalCiEquivalence: 'UNKNOWN',
+    expected, release,
+    userspace: {
+      id: releaseValue(release, 'ID'), versionId: releaseValue(release, 'VERSION_ID'),
+      version: releaseValue(release, 'VERSION')?.match(/^\d+(?:\.\d+)*/)?.[0] ?? null,
+      architecture: probe('dpkgArchitecture', () => execFileSync('/usr/bin/dpkg',
+        ['--print-architecture'], inventoryCommand).trim()),
+    },
+    kernel: {type: os.type(), release: os.release(), version: os.version(), arch: os.arch()},
+    tools: {
+      node: process.version, playwright: metadata?.version ?? null,
+      npm: probe('npm', () => jsonFile(path.resolve(path.dirname(fs.realpathSync(process.execPath)),
+        '../lib/node_modules/npm/package.json')).version ?? null),
+    },
+    browsers: {chromium: browser('chromium-headless-shell'), webkit: browser('webkit')},
+    nodeSha256: probe('nodeSha256', () => shaFile(process.execPath)),
+    dependencies: dependencies ?? {state: audit?.trim() ? 'INCOMPLETE' : 'UNKNOWN', packages: null, audit, incomplete: null},
+    browserInventorySha256: root && explicitCache ?
+      probe('browserInventory', () => browserInventory(root, browsersPath)) : null,
+    executables: Object.fromEntries(Object.entries({
+      chromium: browserExecutables.chromium.relative,
+      webkit: browserExecutables.webkit.relative,
+      webkitWrapper: 'webkit-2248/minibrowser-wpe/MiniBrowser',
+      webkitDispatch: 'webkit-2248/pw_run.sh',
+    }).map(([name, relative]) => [name, explicitCache ?
+      probe('executables.' + name, () => shaFile(path.join(browsersPath, relative))) : null])),
+    config: Object.fromEntries(configKeys.map((key) => [key, process.env[key] ?? null])),
+    readErrors,
+  };
+}
+
+function checkLocalPreconditions(current) {
+  if (process.platform !== 'linux' || current.kernel.arch !== 'x64' || current.userspace.id !== 'ubuntu' ||
+      current.userspace.versionId !== '24.04' || current.userspace.architecture !== 'amd64') {
+    throw new Error('Ubuntu 24.04 x64 required');
+  }
+  if (current.tools.node !== expected.node) throw new Error('Node.js version mismatch');
+  if (current.tools.playwright !== expected.playwright || current.browsers.webkit.revision !== expected.webkit ||
+      current.browsers.chromium.revision !== expected.chromium) throw new Error('Playwright distribution mismatch');
+  for (const key of ['NODE_OPTIONS', 'NODE_PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'PLAYWRIGHT_HOST_PLATFORM_OVERRIDE', 'PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS']) {
+    if (process.env[key]) throw new Error('unsupported inherited setting: ' + key);
+  }
+  if (!current.config.PLAYWRIGHT_BROWSERS_PATH || !path.isAbsolute(current.config.PLAYWRIGHT_BROWSERS_PATH)) {
+    throw new Error('explicit absolute browser cache required');
+  }
+}
+
+function localFingerprintHash(current, approved) {
+  // The launch check precedes runtime capture, which has its own file comparison.
+  const {runtime: currentRuntime, ...prelaunch} = current;
+  const checked = compareFingerprints(prelaunch, prelaunch);
+  if (checked.identity !== 'MATCH') {
+    throw new Error('T4A_BASELINE incomplete: ' + Object.keys(checked.checks).filter((key) =>
+      checked.checks[key] !== 'MATCH').join(', '));
+  }
+  if (approved?.schema === 2) {
+    // Existing approvals still pin their original fields for a local control.
+    const legacy = {schema: 2, scope: current.scope, formalCiEquivalence: current.formalCiEquivalence,
+      expected: current.expected, release: current.release, kernel: current.kernel, nodeSha256: current.nodeSha256,
+      dependencies: current.dependencies, browserInventorySha256: current.browserInventorySha256, config: current.config};
+    if (!isDeepStrictEqual(legacy, approved)) throw new Error('T4A_BASELINE mismatch');
+    return sha(JSON.stringify(legacy));
+  }
+  const {runtime: approvedRuntime, ...approvedPrelaunch} = approved ?? {};
+  const comparison = compareFingerprints(prelaunch, approvedPrelaunch);
+  if (approved?.scope !== 'LOCAL_CONTROL' || approved.formalCiEquivalence !== 'UNKNOWN' ||
+      !isDeepStrictEqual(approved.expected, expected) || comparison.identity !== 'MATCH') {
+    throw new Error('T4A_BASELINE mismatch: ' + Object.keys(comparison.checks).filter((key) =>
+      comparison.checks[key] !== 'MATCH').join(', '));
+  }
+  const {readErrors: unused, ...record} = prelaunch;
+  return sha(JSON.stringify(record));
 }
 
 function assertReference(current, approvedPath, label) {
@@ -108,7 +175,11 @@ function assertReference(current, approvedPath, label) {
 }
 
 function assertBaseline() {
-  return assertReference(baseline(), process.env.T4A_BASELINE, 'T4A_BASELINE');
+  const approvedPath = process.env.T4A_BASELINE;
+  if (!approvedPath || !path.isAbsolute(approvedPath)) throw new Error('absolute T4A_BASELINE required');
+  const current = collectFingerprint();
+  checkLocalPreconditions(current);
+  return localFingerprintHash(current, jsonFile(approvedPath));
 }
 
 function readIdentity(pid) {
@@ -282,9 +353,19 @@ function verifyRuntime(runtime, approvedPath) {
 
 if (require.main === module) {
   try {
-    const destination = process.argv[2];
-    if (!destination) throw new Error('specify a new fingerprint file');
-    fs.writeFileSync(destination, JSON.stringify(baseline(), null, 2) + '\n', {flag: 'wx', mode: 0o600});
+    const [command, first, second, third] = process.argv.slice(2);
+    if (command === '--compare-local' || command === '--compare-ci') {
+      if (!first || !second || third) throw new Error('specify current and reference fingerprint files');
+      const scope = command === '--compare-ci' ? 'FORMAL_CI' : 'LOCAL_CONTROL';
+      process.stdout.write(JSON.stringify(compareFingerprints(jsonFile(first), jsonFile(second), {scope}), null, 2) + '\n');
+    } else {
+      if (!command || Boolean(first) !== Boolean(second) || third) {
+        throw new Error('specify a new fingerprint file and optionally both archived runtime references');
+      }
+      const fingerprint = collectFingerprint();
+      if (first) fingerprint.runtime = {chromium: jsonFile(first), webkit: jsonFile(second)};
+      fs.writeFileSync(command, JSON.stringify(fingerprint, null, 2) + '\n', {flag: 'wx', mode: 0o600});
+    }
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }
-module.exports = {assertBaseline, captureRuntime, dependencyState, ownedDescendants, verifyRuntime};
+module.exports = {assertBaseline, captureRuntime, dependencyState, localFingerprintHash, ownedDescendants, verifyRuntime};
