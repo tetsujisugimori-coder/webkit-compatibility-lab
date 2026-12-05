@@ -1,7 +1,9 @@
 'use strict';
 
 const {setTimeout: delay} = require('node:timers/promises');
-const [mode, variant, target] = process.argv.slice(2);
+const fs = require('node:fs');
+const path = require('node:path');
+const [mode, variant, target, output] = process.argv.slice(2);
 const expected = {page: 'page.close', context: 'context.close', browser: 'browser.disconnected'}[target];
 
 let sequence = 0;
@@ -37,6 +39,41 @@ async function control() {
     page.on('crash', pageCrash);
     context.on('close', contextClose);
     browser.on('disconnected', browserDisconnect);
+    const {captureRuntime, ownedDescendants, verifyRuntime} = require('./environment.cjs');
+    const inventory = captureRuntime(ownedDescendants(process.pid), {engine: variant});
+    const evidence = {inventory, localReferenceSha256: null};
+    let mismatch;
+    if (mode !== 'calibration') {
+      try { evidence.localReferenceSha256 = verifyRuntime(inventory, process.env.T4A_RUNTIME_REFERENCE); }
+      catch (error) {
+        mismatch = error;
+        evidence.referenceError = error.message;
+      }
+    }
+    const fd = fs.openSync(path.join(output, 'runtime.json'), 'wx', 0o600);
+    try {
+      fs.writeFileSync(fd, JSON.stringify(evidence, null, 2) + '\n');
+      fs.fdatasyncSync(fd);
+    } finally { fs.closeSync(fd); }
+    const directory = fs.openSync(output, 'r');
+    try { fs.fsyncSync(directory); }
+    finally { fs.closeSync(directory); }
+    if (mismatch) throw mismatch;
+
+    const saved = new Promise((resolve, reject) => {
+      process.once('message', (message) => {
+        if (message === 'ready.saved') resolve();
+        else reject(new Error('unexpected readiness response'));
+      });
+    });
+    record('observation.ready');
+    await saved;
+    if (mode === 'channel-loss') process.disconnect();
+    if (['cancel', 'observer-loss', 'channel-loss'].includes(mode)) {
+      // The external guard owns cancellation and cleanup for these controls.
+      await delay(60_000);
+      throw new Error('external control was not delivered');
+    }
     record('close.request');
     await {page, context, browser}[target].close();
     record('close.done');
@@ -60,8 +97,9 @@ async function control() {
           (error) => error ? reject(error) : resolve());
       });
     }
-  } catch {
-    record('runner.error');
+  } catch (error) {
+    console.error(error.stack ?? error);
+    if (process.connected) record('runner.error');
     process.exitCode = 4;
-  } finally { process.disconnect(); }
+  } finally { if (process.connected) process.disconnect(); }
 })();

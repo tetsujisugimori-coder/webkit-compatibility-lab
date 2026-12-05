@@ -1,35 +1,48 @@
-# Stage T4-A 合成検証と正常終了対照の準備
+# Stage T4-A 終了通知と停止・回収の対照
 
-[Issue #30](https://github.com/tetsujisugimori-coder/webkit-compatibility-lab/issues/30) の新規作業。T2の親プロセス監視、逐次同期、排他的な原票作成と状態分離を設計上の基準にした。このディレクトリは main を基点に独立して動く。旧 [Draft PR #31](https://github.com/tetsujisugimori-coder/webkit-compatibility-lab/pull/31) の保全審査は HOLD。
+[Issue #30](https://github.com/tetsujisugimori-coder/webkit-compatibility-lab/issues/30) の対照用コード。実ブラウザの対照は `about:blank` と意図的な終了、外部取消、観測経路の途絶を扱う。009の8条件は合成ケース台帳に限定する。旧 [Draft PR #31](https://github.com/tetsujisugimori-coder/webkit-compatibility-lab/pull/31) は保全審査 HOLD。
 
 ## 合成試験
 
-Node.js 24 で実行する。Windows の作業ログは Node.js 24.20.0。専用の空ディレクトリを T4A_EVIDENCE_DIR に指定すると、試行別の原票と受領票を保存する。
+Node.js 24 を使用する。専用の空ディレクトリを `T4A_EVIDENCE_DIR` に指定すると試行別の原票と受領票を保存する。
 
 ```sh
-node --test repro/stage-t4a/trial.test.cjs
+node --test repro/stage-t4a/trial.test.cjs repro/stage-t4a/environment.test.cjs
 node repro/stage-t4a/matrix.cjs /absolute/path/to/new-matrix-directory
 ```
 
-M01–M08 は Chromium／WebKit × main／PR × 単独／先行条件あり。各ラベルを一意の合成試行IDに結び付ける。全行が同一の合成正常通知を使い、実ブラウザ、製品、先行操作とも接続しない。
+M01–M08 は Chromium／WebKit × main／PR × 単独／先行条件あり。各ラベルを一意の合成試行IDに結び付ける。
 
-監督プロセスは子実行器から受け取った通知を逐次同期し、IPC受信順、監督側単調時計、送信側単調時計を記録する。期限、入力損失およびプロセス終了を同じ原票に残し、正常な終端が欠けた試行には PARTIAL を返す。LATE、REVERSED、MISSING は通知の観測結果で、根因は UNKNOWN。異なるプロセスの単調時計を比較しない。Linux の期限時停止は子のプロセスグループまで。別セッションの子孫やホストI/O停止に対する強制回収は未検証。
+## Ubuntu の実ブラウザ対照
 
-## Ubuntu の正常終了対照
-
-正式ログの基準は Ubuntu 24.04.5、Node.js 24.22.3、Playwright 1.58.2。配布メタデータは WebKit 26.0 r2248、Chromium Headless Shell 145.0.7632.6 r1208。専用 Ubuntu 24.04 x64 環境で候補を構築する。正常対照を開始する前に、別プロセスグループのブラウザも停止できる隔離・回収手段を環境側で確認する。Node は事前に固定版を用意する。以下のインストールは実験専用環境で行う。
+Ubuntu 24.04 x64 の専用実行先で Node.js 24.22.3、Playwright 1.58.2、Chromium Headless Shell 145.0.7632.6 r1208、WebKit 26.0 r2248 を使う。対応するブラウザ配布物とシステム依存を実験用の隔離先に用意する。既知のローカル指紋を読み直し、実体が一致したときに試行を進める。
 
 ```sh
+lab="$PWD/repro/stage-t4a"
+evidence="$(mktemp -d)"
 export PLAYWRIGHT_BROWSERS_PATH="$PWD/.t4a-browser-cache"
 npm install --no-save --ignore-scripts --no-audit --no-fund playwright-core@1.58.2
 ./node_modules/.bin/playwright-core install --with-deps chromium webkit
-node repro/stage-t4a/environment.cjs "$PWD/t4a-baseline.json"
-export T4A_BASELINE="$PWD/t4a-baseline.json"
-node repro/stage-t4a/trial.cjs control chromium page "$PWD/t4a-control-chromium-page-01"
+cc -std=c11 -O2 -Wall -Wextra -Werror "$lab/guard.c" -o "$evidence/guard"
+export T4A_BASELINE="$evidence/fingerprint.json"
+node "$lab/environment.cjs" "$T4A_BASELINE"
+node "$lab/control-study.cjs" "$evidence/guard" "$evidence/study" 20
 ```
 
-同様に Chromium と WebKit で page／context／browser を各2回、新しい出力先で実行する。対照は about:blank と意図した正常終了だけを用いる。完了後250msまで通知を観測する。実行基準は Node と配布パッケージ・ブラウザキャッシュのバイト、OSリリース、dpkgインベントリーおよび選択した環境設定。実プロセスに読み込まれた共有ライブラリの実バイト、実ブラウザPIDと開始識別子、正式CIのイメージ同一性は別途実測が必要。現段階の環境ロックは候補。
+初回校正で両エンジンのファイル裏付け付き実行ELFを採取し、ローカル参照を作る。以後の各対照で、PIDと開始時刻、実行ELFのBuild IDとSHA-256、実行可能マッピングのファイル実体を照合する。設定済み、展開のみ、設定途中のパッケージを `dpkg` の原票に含める。ローカル指紋の一致、依存設定の完全性、正式CIの同等性はそれぞれ記録する。
 
-## 受入
+Linuxのガードは子プロセスの回収を引き受けるカーネル機能を使用する。ガードが通知収集の監督プロセスを起動し、監督プロセスがブラウザ操作ワーカーを起動する。監督プロセスが終了すると、ガードはカーネルが自身の子と確認できるプロセスを、プロセスグループをまたいで停止して回収する。`guard.jsonl` の `scope.empty` はガードの子の回収完了を示す。監督プロセスとワーカーの終了結果を別々に記録する。
 
-この便の実測範囲は Windows 合成試験。Ubuntu 実機、r2248正常終了対照、実際の009は未実測。T5開始判断は **NO / HOLD**。Ubuntu 環境の実証、実バイナリ・ロード済み依存の固定、正常対照、実行環境での監督・保全能力の独立確認が未達。旧T3保全例外は [中央 Issue #37](https://github.com/tetsujisugimori-coder/git-preservation-gate/issues/37) を参照。
+監督プロセスはワーカーの通知を受信順に同期保存し、stdoutとstderrも別々に保存する。ワーカーには同期済みの準備通知を返す。外部取消とIPC切断の対照はPARTIALになる。監督プロセスの途絶対照では、ガードが所有する監督プロセスに終了を指示し、ガードの原票と監督原票の保存済み部分を確認する。正常終了時の `ON_TIME` は従来どおり通知の発生順の判定で、別に同一監督時計で測った受信差分を `closeReceiveNs` に保存する。250 msは今回検証する候補の期限で、正式CIや別負荷条件での採用判断には追加の根拠が要る。
+
+## Actions Reliability Lab との観測試作
+
+Actions Reliability Labの [R6-A 固定版](https://github.com/tetsujisugimori-coder/github-actions-reliability-lab/tree/cac3f45388880ef3bb84afe4507c47efa1f149b1/supplement/r6a) を取得し、コアを変更せずに既存原票を再生する。
+
+```sh
+node "$lab/common-replay.mjs" /absolute/path/to/r6a/core.ts "$evidence/study" "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')"
+```
+
+## 受入範囲
+
+T5開始判定は **NO / HOLD**。正式CIと同等な依存状態、旧T3保全、正式な実行承認の確認が必要。保存要件は [中央 Issue #37](https://github.com/tetsujisugimori-coder/git-preservation-gate/issues/37) を参照。

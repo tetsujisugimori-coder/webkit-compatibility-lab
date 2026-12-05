@@ -9,6 +9,26 @@ const controls = {page: 'page.close', context: 'context.close', browser: 'browse
 const scenarios = new Set(['normal', 'missing', 'late', 'reversed', 'interrupted']);
 const MAX_ROWS = 64;
 const MAX_ROW_BYTES = 8192;
+const MAX_STREAM_BYTES = 256 * 1024;
+const guardedModes = new Set(['control', 'calibration', 'cancel', 'channel-loss', 'observer-loss']);
+const validEvents = new Set(['close.request', 'close.done', 'page.crash', 'runner.error',
+  'runner.finished', 'observation.ready', ...Object.values(controls)]);
+
+function durableFile(filename, bytes) {
+  const fd = fs.openSync(filename, 'wx', 0o600);
+  try {
+    fs.writeFileSync(fd, bytes);
+    fs.fdatasyncSync(fd);
+  } finally { fs.closeSync(fd); }
+}
+
+function syncDirectory(directory) {
+  if (process.platform === 'win32') return;
+  const fd = fs.openSync(directory, 'r');
+  try { fs.fsyncSync(fd); }
+  finally { fs.closeSync(fd); }
+}
+
 
 function classify(rows, expected) {
   const find = (event) => rows.filter((row) => row.source === 'runner' && row.event === event);
@@ -17,7 +37,7 @@ function classify(rows, expected) {
   const [done] = find('close.done');
   const [finished] = find('runner.finished');
   const failures = find('runner.error');
-  const losses = rows.filter((row) => row.source === 'supervisor' && ['deadline', 'input.loss', 'child.error'].includes(row.event));
+  const losses = rows.filter((row) => row.source === 'supervisor' && ['deadline', 'input.loss', 'child.error', 'observer.channel_lost', 'external.cancel'].includes(row.event));
   const exits = rows.filter((row) => row.source === 'supervisor' && row.event === 'child.close');
   const [exited] = exits;
   const runnerRows = rows.filter((row) => row.source === 'runner');
@@ -37,12 +57,15 @@ function classify(rows, expected) {
 }
 
 async function run(mode, engineOrScenario, target, output, {deadlineMs = 30_000} = {}) {
-  if (!Object.hasOwn(controls, target) || !output ||
+  const guarded = guardedModes.has(mode);
+  if (!Object.hasOwn(controls, target) || !output || !Number.isSafeInteger(deadlineMs) || deadlineMs < 1 ||
       (mode === 'synthetic' ? !scenarios.has(engineOrScenario) :
-        mode !== 'control' || !['chromium', 'webkit'].includes(engineOrScenario))) {
-    throw new TypeError('expected synthetic <scenario> or control <engine>, then <target> <new-output-directory>');
+        !guarded || !['chromium', 'webkit'].includes(engineOrScenario))) {
+    throw new TypeError('expected synthetic <scenario> or a guarded browser mode, then <target> <new-output-directory>');
   }
-  const fingerprint = mode === 'control' ? require('./environment.cjs').assertBaseline() : null;
+  if (guarded && (process.platform !== 'linux' || process.env.T4A_GUARD_PID !== String(process.ppid))) {
+    throw new Error('real browser controls require the Linux guard launcher');
+  }
   fs.mkdirSync(output, {mode: 0o700});
   const eventPath = path.join(output, 'events.jsonl');
   const file = fs.openSync(eventPath, 'wx', 0o600);
@@ -54,6 +77,33 @@ async function run(mode, engineOrScenario, target, output, {deadlineMs = 30_000}
   let timer;
   let child;
   let failure;
+
+  function streamLog(stream, name) {
+    const filename = path.join(output, name + '.log');
+    const fd = fs.openSync(filename, 'wx', 0o600);
+    let bytes = 0;
+    let truncated = false;
+    stream.on('data', (block) => {
+      if (truncated || failure) return;
+      try {
+        const accepted = block.subarray(0, Math.max(0, MAX_STREAM_BYTES - bytes));
+        if (accepted.length) {
+          fs.writeFileSync(fd, accepted);
+          fs.fdatasyncSync(fd);
+          bytes += accepted.length;
+        }
+        if (accepted.length < block.length) {
+          truncated = true;
+          append('supervisor', 'stream.truncated', {name, bytes});
+        }
+      } catch (error) {
+        failure = error;
+        terminate();
+      }
+    });
+    return () => fs.closeSync(fd);
+  }
+
   function append(source, event, fields = {}) {
     const row = {runId, sequence: rows.length + 1, seenNs: process.hrtime.bigint().toString(), source, event, ...fields};
     const bytes = Buffer.from(JSON.stringify(row) + '\n');
@@ -68,29 +118,48 @@ async function run(mode, engineOrScenario, target, output, {deadlineMs = 30_000}
     rows.push(row);
   }
   function terminate() {
-    if (!child.pid) return;
-    if (process.platform === 'win32') { child.kill('SIGKILL'); return; }
+    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+    // In guarded runs the subreaper handles descendants, including separate sessions.
+    if (guarded || process.platform === 'win32') { child.kill('SIGKILL'); return; }
     try { process.kill(-child.pid, 'SIGKILL'); }
     catch (error) { if (error.code !== 'ESRCH') throw error; }
   }
+
+  let stopped = false;
   function stop(event, code) {
+    if (stopped) return;
+    stopped = true;
     append('supervisor', event, {code});
     terminate();
   }
+
+  const interrupt = () => stop('deadline', 'GUARD_TIMEOUT');
+  const cancel = () => stop('external.cancel', 'EXTERNAL_SIGTERM');
+  const closeStreams = [];
   try {
-    append('supervisor', 'trial.begin', {mode, engineOrScenario, target, platform: process.platform, node: process.version, fingerprint});
-    child = fork(path.join(__dirname, 'worker.cjs'), [mode, engineOrScenario, target], {
-      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    append('supervisor', 'trial.begin', {mode, engineOrScenario, target, platform: process.platform, node: process.version, pid: process.pid});
+    syncDirectory(output);
+    syncDirectory(path.dirname(output));
+    if (guarded) {
+      process.once('SIGTERM', cancel);
+      process.once('SIGINT', interrupt);
+    }
+    const fingerprint = guarded ? require('./environment.cjs').assertBaseline() : null;
+    if (guarded) append('supervisor', 'environment.checked', {fingerprint});
+    child = fork(path.join(__dirname, 'worker.cjs'), [mode, engineOrScenario, target, output], {
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       execArgv: [],
       detached: process.platform !== 'win32',
     });
     append('supervisor', 'child.spawn', {pid: child.pid ?? null});
+    closeStreams.push(streamLog(child.stdout, 'stdout'), streamLog(child.stderr, 'stderr'));
+    syncDirectory(output);
     child.on('message', (message) => {
-      if (rejecting || failure) return;
+      if (rejecting || failure || stopped) return;
       try {
         if (runnerSequence >= MAX_ROWS || !message || !Number.isSafeInteger(message.tick) ||
             message.tick < previousTick || message.sequence !== runnerSequence + 1 ||
-            !['close.request', 'close.done', 'page.crash', 'runner.error', 'runner.finished', ...Object.values(controls)].includes(message.event)) {
+            !validEvents.has(message.event)) {
           rejecting = true;
           stop('input.loss', 'INVALID_OR_EXCESS_EVENTS');
           return;
@@ -98,9 +167,19 @@ async function run(mode, engineOrScenario, target, output, {deadlineMs = 30_000}
         previousTick = message.tick;
         runnerSequence++;
         append('runner', message.event, {tick: message.tick, runnerSequence});
+        if (message.event === 'observation.ready' && child.connected) {
+          child.send('ready.saved', (error) => {
+            if (error && !stopped) stop('input.loss', 'READY_ACK_FAILED');
+          });
+        }
       } catch (error) {
         failure = error;
         terminate();
+      }
+    });
+    child.on('disconnect', () => {
+      if (guarded && !stopped && rows.findLast((row) => row.source === 'runner')?.event !== 'runner.finished') {
+        stop('observer.channel_lost', 'IPC_DISCONNECTED');
       }
     });
     child.on('error', (error) => {
@@ -117,20 +196,25 @@ async function run(mode, engineOrScenario, target, output, {deadlineMs = 30_000}
     append('supervisor', 'child.close', {code, signal});
   } finally {
     clearTimeout(timer);
+    process.removeListener('SIGINT', interrupt);
+    process.removeListener('SIGTERM', cancel);
+    for (const closeStream of closeStreams) closeStream();
     fs.closeSync(file);
   }
   const original = fs.readFileSync(eventPath);
   const verdict = classify(rows, controls[target]);
-  if (mode === 'control' && verdict.status === 'MISSING') verdict.status = 'NOT_OBSERVED_WITHIN_WINDOW';
+  if (guarded && verdict.status === 'MISSING') verdict.status = 'NOT_OBSERVED_WITHIN_WINDOW';
+  const requested = rows.find((row) => row.source === 'runner' && row.event === 'close.request');
+  const received = rows.find((row) => row.source === 'runner' && row.event === controls[target]);
+  const closeReceiveNs = requested && received && received.sequence > requested.sequence
+    ? (BigInt(received.seenNs) - BigInt(requested.seenNs)).toString() : null;
   const receipt = {
     runId, mode, engineOrScenario, target, rows: rows.length,
-    bytes: original.length, sha256: createHash('sha256').update(original).digest('hex'), verdict,
+    bytes: original.length, sha256: createHash('sha256').update(original).digest('hex'),
+    closeReceiveNs, verdict,
   };
-  const receiptFile = fs.openSync(path.join(output, 'receipt.json'), 'wx', 0o600);
-  try {
-    fs.writeFileSync(receiptFile, JSON.stringify(receipt, null, 2) + '\n');
-    fs.fdatasyncSync(receiptFile);
-  } finally { fs.closeSync(receiptFile); }
+  durableFile(path.join(output, 'receipt.json'), JSON.stringify(receipt, null, 2) + '\n');
+  syncDirectory(output);
   return receipt;
 }
 
