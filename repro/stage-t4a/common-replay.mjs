@@ -1,4 +1,5 @@
 import observation from './observation.cjs';
+import contract from './evidence-contract.cjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
@@ -19,16 +20,13 @@ const isPid = (value) => Number.isSafeInteger(value) && value > 0;
 const isSha = (value, length) => typeof value === 'string' && value.length === length && /^[a-f0-9]+$/.test(value);
 
 function readJournal(filename) {
-  const bytes = fs.readFileSync(filename);
-  if (bytes.length > 2 * 1024 * 1024) throw new Error('journal exceeds replay size limit');
-  const lines = new TextDecoder('utf-8', {fatal: true}).decode(bytes).split('\n');
-  if (lines.pop() !== '') throw new Error('journal contains an unfinished line');
-  return {bytes, rows: lines.map(JSON.parse), sha256: sha(bytes)};
+  const bytes = contract.readEvidenceFile(filename);
+  return {bytes, rows: contract.parseJournal(bytes), sha256: sha(bytes)};
 }
 
 function optionalReceipt(filename) {
   try {
-    const receipt = JSON.parse(fs.readFileSync(filename, 'utf8'));
+    const receipt = JSON.parse(contract.readEvidenceFile(filename).toString('utf8'));
     if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt) ||
       !sourceVerdicts.has(receipt.verdict?.status)) throw new Error('malformed observer receipt');
     return receipt;
@@ -130,7 +128,8 @@ export function replayGuardedTrial(core, directory, {commit, tree, deadlineMs = 
     typeof begin.runId !== 'string' || !begin.runId || !Object.hasOwn(safeTargets, begin.target)) {
     throw new Error('observer trial start is missing or malformed');
   }
-  const capture = observation.verifyStage(path.join(directory, 'trial'), begin, receipt);
+  const verification = observation.verifyReceipt(path.join(directory, 'trial'), begin, receipt, observer.bytes);
+  const capture = verification?.capture;
   const completeReceipt = capture?.storage === 'PARTIAL' ? null : receipt;
   const fingerprints = observer.rows.filter(({source, event}) => source === 'supervisor' && event === 'environment.checked');
   if (fingerprints.length > 1 || (fingerprints.length === 1 && !isSha(fingerprints[0].fingerprint, 64))) {
@@ -153,9 +152,17 @@ export function replayGuardedTrial(core, directory, {commit, tree, deadlineMs = 
   const notification = core.observe(observed.data, plan, {source: 'runner', target: begin.target,
     type: safeTargets[begin.target], applicable: Boolean(request), deadlineNs, afterReceiveSeq: request?.receivedSeq});
   const terminal = observer.rows.at(-1);
+  const point = (ns) => ({clock: plan.receiverClock, ns});
+  const receiverWindow = contract.evaluateWindow({
+    request: request && point(request.receivedNs),
+    receive: notification.rows.length === 1 ? point(notification.rows[0].receivedNs) : null,
+    end: terminal?.event === 'child.close' ? point(terminal.seenNs) : null,
+    boundary: capture?.observation === 'COMPLETE' ? 'CLEAN' :
+      capture?.observation === 'PARTIAL' ? 'INTERRUPTED' : 'UNKNOWN',
+    deadlineMs,
+  });
   const uncoveredDeadline = capture && notification.coverage === 'MISSING' &&
-    (capture.storage === 'PARTIAL' || terminal?.event !== 'child.close' || !isClock(terminal.seenNs) ||
-      !deadlineNs || BigInt(terminal.seenNs) < BigInt(deadlineNs));
+    (capture.storage === 'PARTIAL' || receiverWindow !== 'NOT_OBSERVED_BY_END');
   const runnerExit = core.observe(observed.data, plan, {source: 'supervisor', target: 'runner', type: 'runner.exit'});
   const guardEvent = (type, cardinality) => core.observe(guarded.data, guardPlan,
     {source: 'guard', target: 'owned-scope', type, cardinality});
@@ -163,6 +170,9 @@ export function replayGuardedTrial(core, directory, {commit, tree, deadlineMs = 
   const channelLost = observerEvent('observer.channel_lost');
   const scope = guardEvent('scope.empty');
   const observerExit = guardEvent('observer.exit');
+  const operationOutcome = observer.rows.some((row) => row.source === 'runner' && row.event === 'runner.error')
+    ? 'FAIL' : capture?.observation === 'COMPLETE' && verification.evidenceIntegrity === 'PASS' &&
+      !observed.data.errors.length ? 'PASS' : 'UNKNOWN';
   return {
     name, mode: begin.mode, engine: begin.engineOrScenario, target: begin.target,
     identity, observerSha256: observer.sha256, guardSha256: guard.sha256,
@@ -170,16 +180,26 @@ export function replayGuardedTrial(core, directory, {commit, tree, deadlineMs = 
     observerStorage: observed.data.storage, guardStorage: guarded.data.storage,
     guardTerminalBasis: scope.coverage === 'OBSERVED' ? 'source-journal-scope.empty' : 'UNKNOWN',
     guardReceipt: guarded.data.storage === 'OBSERVED' ? 'PROJECTION_ONLY' : 'UNAVAILABLE',
-    errors: [...observed.data.errors, ...guarded.data.errors, ...guarded.errors],
-    sourceVerdict: capture && observed.data.errors.length ? 'UNKNOWN' : completeReceipt?.verdict?.status ?? 'UNKNOWN',
+    errors: [...(verification?.errors ?? []), ...observed.data.errors, ...guarded.data.errors, ...guarded.errors],
+    sourceVerdict: verification?.evidenceIntegrity === 'PASS' && !observed.data.errors.length
+      ? verification.derived.verdict.status : 'UNKNOWN',
+    reportedSourceVerdict: receipt?.verdict?.status ?? 'UNKNOWN',
+    byteIntegrity: verification?.byteIntegrity ?? 'LEGACY_UNVERIFIED',
+    observerEvidenceIntegrity: observed.data.errors.length ? 'PARTIAL' : verification?.evidenceIntegrity ?? 'LEGACY_UNVERIFIED',
+    evidenceIntegrity: verification && (observed.data.errors.length || guarded.data.errors.length ||
+      guarded.errors.length || guarded.data.storage !== 'OBSERVED') ? 'PARTIAL' : verification?.evidenceIntegrity ?? 'LEGACY_UNVERIFIED',
+    receiverWindow, operationOutcome,
+    recordedNotification: capture?.notification ?? 'UNKNOWN',
+    observationCompletion: capture?.observation ?? 'UNKNOWN',
     stagedStorage: capture?.storage ?? 'LEGACY_UNVERIFIED',
     deadlineMs,
-    notification: requests.coverage === 'PATH_ERROR' ? 'PATH_ERROR' :
+    notification: requests.coverage === 'PATH_ERROR' || (receipt && verification?.errors.length) ? 'PATH_ERROR' :
       uncoveredDeadline ? 'NOT_TESTED' : notification.coverage,
     firstReceivedAfterRequestNs: request && notification.rows.length === 1
       ? String(BigInt(notification.rows[0].receivedNs) - BigInt(request.receivedNs)) : null,
-    observationPath: channelLost.coverage === 'OBSERVED' || observed.data.storage === 'INTERRUPTED'
-      ? 'INTERRUPTED' : observed.data.storage,
+    observationPath: channelLost.coverage === 'OBSERVED' ? 'INTERRUPTED' :
+      receipt && verification?.errors.length ? 'PATH_ERROR' :
+        observed.data.storage,
     runnerExit: runnerExit.coverage === 'OBSERVED' ? {
       code: runnerExit.rows[0].payload.code, signal: runnerExit.rows[0].payload.signal,
     } : 'UNKNOWN',
@@ -212,7 +232,7 @@ async function main(corePath, evidence, commit, tree, deadline = '250') {
     }
   });
   console.log(JSON.stringify(summary, null, 2));
-  if (summary.some((trial) => trial.errors.length > 0)) process.exitCode = 1;
+  if (summary.some((trial) => trial.errors.length > 0 || trial.evidenceIntegrity === 'PARTIAL')) process.exitCode = 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

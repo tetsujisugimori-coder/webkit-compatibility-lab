@@ -5,7 +5,7 @@ const path = require('node:path');
 const {fork} = require('node:child_process');
 const {createHash, randomUUID} = require('node:crypto');
 
-const {limit, openJournal, schema: observationSchema, stage} = require('./observation.cjs');
+const {classify, deriveReceiptFields, limit, openJournal, schema: observationSchema, stage} = require('./observation.cjs');
 
 const controls = {page: 'page.close', context: 'context.close', browser: 'browser.disconnected'};
 const scenarios = new Set(['normal', 'streams', 'missing', 'late', 'reversed', 'interrupted']);
@@ -29,32 +29,6 @@ function syncDirectory(directory) {
   finally { fs.closeSync(fd); }
 }
 
-
-function classify(rows, expected) {
-  const find = (event) => rows.filter((row) => row.source === 'runner' && row.event === event);
-  const [request] = find('close.request');
-  const [delivered] = find(expected);
-  const [done] = find('close.done');
-  const [finished] = find('runner.finished');
-  const failures = find('runner.error');
-  const losses = rows.filter((row) => row.source === 'supervisor' && ['deadline', 'input.loss', 'child.error', 'observer.channel_lost', 'external.cancel'].includes(row.event));
-  const exits = rows.filter((row) => row.source === 'supervisor' && row.event === 'child.close');
-  const [exited] = exits;
-  const runnerRows = rows.filter((row) => row.source === 'runner');
-  const monotonic = runnerRows.every((row, index) => Number.isSafeInteger(row.tick) && row.tick >= 0 &&
-    (index === 0 || row.tick >= runnerRows[index - 1].tick));
-  const cleanExit = exits.length === 1 && rows.at(-1) === exited && exited.code === 0 && exited.signal === null;
-  const unique = [find('close.request'), find('close.done'), find(expected), find('runner.finished')].every((hits) => hits.length <= 1);
-  let status;
-  if (!cleanExit || !monotonic || (failures.length || find('page.crash').length) || losses.length || !unique || !request || !done || !finished || finished.tick < done.tick || rows.findLast((row) => row.source === 'runner') !== finished) status = 'PARTIAL';
-  else if (done.tick <= request.tick) status = 'UNKNOWN';
-  else if (!delivered) status = 'MISSING';
-  else if (delivered.tick < request.tick) status = 'REVERSED';
-  else if (delivered.tick === request.tick || delivered.tick === done.tick) status = 'UNKNOWN';
-  else if (delivered.tick > done.tick) status = 'LATE';
-  else status = 'ON_TIME';
-  return {status, cause: 'UNKNOWN'};
-}
 
 async function run(mode, engineOrScenario, target, output, {deadlineMs = 30_000} = {}) {
   const guarded = guardedModes.has(mode);
@@ -207,20 +181,11 @@ async function run(mode, engineOrScenario, target, output, {deadlineMs = 30_000}
   }
   const original = fs.readFileSync(eventPath);
   const capture = stage(output);
-  const verdict = classify(rows, controls[target]);
-  if (verdict.status === 'ON_TIME' && (capture.storage !== 'COMPLETE' || capture.observation !== 'COMPLETE' || capture.timing !== 'WITHIN_WINDOW' ||
-      capture.sourceOrder !== 'BETWEEN_REQUEST_AND_DONE')) {
-    verdict.status = 'PARTIAL';
-  }
-  if (guarded && verdict.status === 'MISSING') verdict.status = 'NOT_OBSERVED_WITHIN_WINDOW';
-  const requested = rows.find((row) => row.source === 'runner' && row.event === 'close.request');
-  const received = rows.find((row) => row.source === 'runner' && row.event === controls[target]);
-  const closeReceiveNs = requested && received && received.sequence > requested.sequence
-    ? (BigInt(received.receivedNs) - BigInt(requested.receivedNs)).toString() : null;
+  const fields = deriveReceiptFields(rows, rows[0], capture);
   const receipt = {
     runId, mode, engineOrScenario, target, rows: rows.length,
     bytes: original.length, sha256: createHash('sha256').update(original).digest('hex'),
-    closeReceiveNs, verdict, capture,
+    ...fields, capture,
   };
   durableFile(path.join(output, 'receipt.json'), JSON.stringify(receipt, null, 2) + '\n');
   syncDirectory(output);
