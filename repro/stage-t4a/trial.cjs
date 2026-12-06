@@ -5,10 +5,10 @@ const path = require('node:path');
 const {fork} = require('node:child_process');
 const {createHash, randomUUID} = require('node:crypto');
 
+const {limit, openJournal, schema: observationSchema, stage} = require('./observation.cjs');
+
 const controls = {page: 'page.close', context: 'context.close', browser: 'browser.disconnected'};
-const scenarios = new Set(['normal', 'missing', 'late', 'reversed', 'interrupted']);
-const MAX_ROWS = 64;
-const MAX_ROW_BYTES = 8192;
+const scenarios = new Set(['normal', 'streams', 'missing', 'late', 'reversed', 'interrupted']);
 const MAX_STREAM_BYTES = 256 * 1024;
 const guardedModes = new Set(['control', 'calibration', 'cancel', 'channel-loss', 'observer-loss']);
 const validEvents = new Set(['close.request', 'close.done', 'page.crash', 'runner.error',
@@ -68,7 +68,9 @@ async function run(mode, engineOrScenario, target, output, {deadlineMs = 30_000}
   }
   fs.mkdirSync(output, {mode: 0o700});
   const eventPath = path.join(output, 'events.jsonl');
-  const file = fs.openSync(eventPath, 'wx', 0o600);
+  const file = openJournal(eventPath);
+  const ingress = openJournal(path.join(output, 'received.jsonl'));
+  let ingressCount = 0;
   const rows = [];
   const runId = randomUUID();
   let runnerSequence = 0;
@@ -83,6 +85,10 @@ async function run(mode, engineOrScenario, target, output, {deadlineMs = 30_000}
     const fd = fs.openSync(filename, 'wx', 0o600);
     let bytes = 0;
     let truncated = false;
+    stream.once('end', () => {
+      try { append('supervisor', 'stream.end', {name, bytes}); }
+      catch (error) { failure = error; }
+    });
     stream.on('data', (block) => {
       if (truncated || failure) return;
       try {
@@ -106,15 +112,7 @@ async function run(mode, engineOrScenario, target, output, {deadlineMs = 30_000}
 
   function append(source, event, fields = {}) {
     const row = {runId, sequence: rows.length + 1, seenNs: process.hrtime.bigint().toString(), source, event, ...fields};
-    const bytes = Buffer.from(JSON.stringify(row) + '\n');
-    if (bytes.length > MAX_ROW_BYTES) throw new Error('oversized event');
-    let offset = 0;
-    while (offset < bytes.length) {
-      const written = fs.writeSync(file, bytes, offset);
-      if (written <= 0) throw new Error('short journal write');
-      offset += written;
-    }
-    fs.fdatasyncSync(file);
+    file.append(row);
     rows.push(row);
   }
   function terminate() {
@@ -137,7 +135,7 @@ async function run(mode, engineOrScenario, target, output, {deadlineMs = 30_000}
   const cancel = () => stop('external.cancel', 'EXTERNAL_SIGTERM');
   const closeStreams = [];
   try {
-    append('supervisor', 'trial.begin', {mode, engineOrScenario, target, platform: process.platform, node: process.version, pid: process.pid});
+    append('supervisor', 'trial.begin', {mode, engineOrScenario, target, observationSchema, platform: process.platform, node: process.version, pid: process.pid});
     syncDirectory(output);
     syncDirectory(path.dirname(output));
     if (guarded) {
@@ -146,7 +144,7 @@ async function run(mode, engineOrScenario, target, output, {deadlineMs = 30_000}
     }
     const fingerprint = guarded ? require('./environment.cjs').assertBaseline() : null;
     if (guarded) append('supervisor', 'environment.checked', {fingerprint});
-    child = fork(path.join(__dirname, 'worker.cjs'), [mode, engineOrScenario, target, output], {
+    child = fork(path.join(__dirname, 'worker.cjs'), [mode, engineOrScenario, target, output, runId], {
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       execArgv: [],
       detached: process.platform !== 'win32',
@@ -155,18 +153,23 @@ async function run(mode, engineOrScenario, target, output, {deadlineMs = 30_000}
     closeStreams.push(streamLog(child.stdout, 'stdout'), streamLog(child.stderr, 'stderr'));
     syncDirectory(output);
     child.on('message', (message) => {
-      if (rejecting || failure || stopped) return;
+      const seenNs = process.hrtime.bigint().toString();
       try {
-        if (runnerSequence >= MAX_ROWS || !message || !Number.isSafeInteger(message.tick) ||
+        const {sequence, tick, event, emittedNs, targetId} = message ?? {};
+        if (ingressCount++ < limit) ingress.append({sequence, event, emittedNs, targetId, receivedNs: seenNs});
+        if (rejecting || failure || stopped) return;
+        if (runnerSequence >= limit || !message || !Number.isSafeInteger(message.tick) ||
             message.tick < previousTick || message.sequence !== runnerSequence + 1 ||
-            !validEvents.has(message.event)) {
+            !validEvents.has(event) || targetId !== runId + ':' + target ||
+            typeof emittedNs !== 'string' || !/^(0|[1-9]\d{0,23})$/.test(emittedNs) ||
+            BigInt(emittedNs) / 1_000n !== BigInt(tick)) {
           rejecting = true;
           stop('input.loss', 'INVALID_OR_EXCESS_EVENTS');
           return;
         }
         previousTick = message.tick;
         runnerSequence++;
-        append('runner', message.event, {tick: message.tick, runnerSequence});
+        append('runner', message.event, {tick, runnerSequence, targetId, emittedNs, receivedNs: seenNs});
         if (message.event === 'observation.ready' && child.connected) {
           child.send('ready.saved', (error) => {
             if (error && !stopped) stop('input.loss', 'READY_ACK_FAILED');
@@ -199,19 +202,25 @@ async function run(mode, engineOrScenario, target, output, {deadlineMs = 30_000}
     process.removeListener('SIGINT', interrupt);
     process.removeListener('SIGTERM', cancel);
     for (const closeStream of closeStreams) closeStream();
-    fs.closeSync(file);
+    ingress.close();
+    file.close();
   }
   const original = fs.readFileSync(eventPath);
+  const capture = stage(output);
   const verdict = classify(rows, controls[target]);
+  if (verdict.status === 'ON_TIME' && (capture.storage !== 'COMPLETE' || capture.observation !== 'COMPLETE' || capture.timing !== 'WITHIN_WINDOW' ||
+      capture.sourceOrder !== 'BETWEEN_REQUEST_AND_DONE')) {
+    verdict.status = 'PARTIAL';
+  }
   if (guarded && verdict.status === 'MISSING') verdict.status = 'NOT_OBSERVED_WITHIN_WINDOW';
   const requested = rows.find((row) => row.source === 'runner' && row.event === 'close.request');
   const received = rows.find((row) => row.source === 'runner' && row.event === controls[target]);
   const closeReceiveNs = requested && received && received.sequence > requested.sequence
-    ? (BigInt(received.seenNs) - BigInt(requested.seenNs)).toString() : null;
+    ? (BigInt(received.receivedNs) - BigInt(requested.receivedNs)).toString() : null;
   const receipt = {
     runId, mode, engineOrScenario, target, rows: rows.length,
     bytes: original.length, sha256: createHash('sha256').update(original).digest('hex'),
-    closeReceiveNs, verdict,
+    closeReceiveNs, verdict, capture,
   };
   durableFile(path.join(output, 'receipt.json'), JSON.stringify(receipt, null, 2) + '\n');
   syncDirectory(output);

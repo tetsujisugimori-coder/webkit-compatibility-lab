@@ -1,3 +1,4 @@
+import observation from './observation.cjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
@@ -82,7 +83,7 @@ function projectObserver(core, input, receipt, plan, begin) {
       type, phase: 'test', sourceClock: plan.sources[row.source].clock,
       sourceNs: runner ? String(BigInt(row.tick) * 1_000n) : row.seenNs,
       sourceSeq: runner ? row.runnerSequence : ++supervisorSeq,
-      receiverClock: plan.receiverClock, receivedNs: row.seenNs, receivedSeq: row.sequence, payload};
+      receiverClock: plan.receiverClock, receivedNs: row.receivedNs ?? row.seenNs, receivedSeq: row.sequence, payload};
   });
   return replayProjection(core, plan, rows, receipt !== null);
 }
@@ -129,6 +130,8 @@ export function replayGuardedTrial(core, directory, {commit, tree, deadlineMs = 
     typeof begin.runId !== 'string' || !begin.runId || !Object.hasOwn(safeTargets, begin.target)) {
     throw new Error('observer trial start is missing or malformed');
   }
+  const capture = observation.verifyStage(path.join(directory, 'trial'), begin, receipt);
+  const completeReceipt = capture?.storage === 'PARTIAL' ? null : receipt;
   const fingerprints = observer.rows.filter(({source, event}) => source === 'supervisor' && event === 'environment.checked');
   if (fingerprints.length > 1 || (fingerprints.length === 1 && !isSha(fingerprints[0].fingerprint, 64))) {
     throw new Error('observer environment fingerprint is duplicate or malformed');
@@ -142,13 +145,17 @@ export function replayGuardedTrial(core, directory, {commit, tree, deadlineMs = 
       runner: {clock: 't4a-runner', targets: ['runner', ...Object.keys(safeTargets)]}}};
   const guardPlan = {...plan, receiverClock: 't4a-guard',
     sources: {guard: {clock: 't4a-guard', targets: ['owned-scope']}}};
-  const observed = projectObserver(core, observer, receipt, plan, begin);
+  const observed = projectObserver(core, observer, completeReceipt, plan, begin);
   const guarded = projectGuard(core, guard, guardPlan, begin.pid);
   const requests = core.observe(observed.data, plan, {source: 'runner', target: begin.target, type: 'close.request'});
   const request = requests.rows.length === 1 ? requests.rows[0] : undefined;
   const deadlineNs = request && String(BigInt(request.receivedNs) + BigInt(deadlineMs) * 1_000_000n);
   const notification = core.observe(observed.data, plan, {source: 'runner', target: begin.target,
     type: safeTargets[begin.target], applicable: Boolean(request), deadlineNs, afterReceiveSeq: request?.receivedSeq});
+  const terminal = observer.rows.at(-1);
+  const uncoveredDeadline = capture && notification.coverage === 'MISSING' &&
+    (capture.storage === 'PARTIAL' || terminal?.event !== 'child.close' || !isClock(terminal.seenNs) ||
+      !deadlineNs || BigInt(terminal.seenNs) < BigInt(deadlineNs));
   const runnerExit = core.observe(observed.data, plan, {source: 'supervisor', target: 'runner', type: 'runner.exit'});
   const guardEvent = (type, cardinality) => core.observe(guarded.data, guardPlan,
     {source: 'guard', target: 'owned-scope', type, cardinality});
@@ -164,9 +171,11 @@ export function replayGuardedTrial(core, directory, {commit, tree, deadlineMs = 
     guardTerminalBasis: scope.coverage === 'OBSERVED' ? 'source-journal-scope.empty' : 'UNKNOWN',
     guardReceipt: guarded.data.storage === 'OBSERVED' ? 'PROJECTION_ONLY' : 'UNAVAILABLE',
     errors: [...observed.data.errors, ...guarded.data.errors, ...guarded.errors],
-    sourceVerdict: receipt?.verdict?.status ?? 'UNKNOWN',
+    sourceVerdict: capture && observed.data.errors.length ? 'UNKNOWN' : completeReceipt?.verdict?.status ?? 'UNKNOWN',
+    stagedStorage: capture?.storage ?? 'LEGACY_UNVERIFIED',
     deadlineMs,
-    notification: requests.coverage === 'PATH_ERROR' ? 'PATH_ERROR' : notification.coverage,
+    notification: requests.coverage === 'PATH_ERROR' ? 'PATH_ERROR' :
+      uncoveredDeadline ? 'NOT_TESTED' : notification.coverage,
     firstReceivedAfterRequestNs: request && notification.rows.length === 1
       ? String(BigInt(notification.rows[0].receivedNs) - BigInt(request.receivedNs)) : null,
     observationPath: channelLost.coverage === 'OBSERVED' || observed.data.storage === 'INTERRUPTED'

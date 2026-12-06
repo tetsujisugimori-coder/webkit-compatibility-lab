@@ -49,6 +49,21 @@ node "$lab/environment.cjs" --compare-ci "$evidence/local.json" "$evidence/ci-re
 
 正式CI比較には、既存の正式Runに由来するスキーマ3の参照値を使用する。参照側に `scope: FORMAL_CI_REFERENCE` と `source` の `repository`、数値文字列の `runId`・`jobId` を記録する。runnerのイメージと版、agent、provisioner、両エンジンの既存ELF計測を比較する。指紋採取のファイル引数に Chromium、WebKit の既存ランタイム参照JSONをこの順で続けると、両エンジンの既存計測記録も添えられる。比較コマンドは添付したELF計測も比較する。起動前照合の対象は起動前に取得できる指紋で、実行中のELFには既存の実行時照合を使用する。参照JSONの来歴と採取時点を実行記録に残す。比較コマンドからブラウザは起動しない。正式CIの原票が不足していれば、分かる項目ごとの結果を残す。判定範囲は記録済みフィールドであり、VM負荷や全時点のロード状態は別途検証が必要。
 
+## 通知の収集と段階保存
+
+通知には試行IDと論理対象ID、発行側の連番・単調時計、収集側の受信単調時計を付ける。発行側の原票はワーカー内で同期保存し、IPCで受けた内容は監督側の受信原票へ同期保存する。監督側は従来の判定用原票も保存し、再読取で3経路を照合する。対象IDは試行内の page・context・browser の論理対象を示す。ブラウザ内部の識別子や内部発行は UNKNOWN。
+
+| 段階 | ファイル・判断 |
+| --- | --- |
+| 発行記録 | `emitted.jsonl`。ワーカーがIPC送信前に同期保存 |
+| 受信・判定用記録 | `received.jsonl` は監督のコールバック入口。 `events.jsonl` は検査後の判定用記録 |
+| 標準出力・標準エラー | `stdout.log` と `stderr.log`。各ストリームの終了・バイト数を記録。途中打切りは保存PARTIAL |
+| 保存完了 | `receipt.json` の `capture` が5ファイルのサイズとSHA-256を結び付ける。再読取に失敗した場合は保存PARTIAL |
+
+受信・期限・観測完結・保存完了を個別に記録する。250 ms は受信時計で close.request を受けた時点を起点とし、同じ時計の通知受信時刻で判定する。発行時計と受信時計の差は計算しない。期限がまだ経過しておらず、期待通知が未着の試行では期限判定を UNKNOWN とする。通知が観測されても、それ以前の異常や原票の問題は残る。旧原票の再生は可能で、新しい段階保存の確認欄には `LEGACY_UNVERIFIED` を出す。
+
+発行原票と受信原票は別プロセスで保存する。受信と判定用記録には同じ監督プロセスが関与し、監督停止時の受信継続やホスト障害時の永続性は別途検証が必要。
+
 ## Actions Reliability Lab との観測試作
 
 Actions Reliability Labの [R6-A 固定版](https://github.com/tetsujisugimori-coder/github-actions-reliability-lab/tree/cac3f45388880ef3bb84afe4507c47efa1f149b1/supplement/r6a) を取得し、コアを変更せずに既存原票を再生する。

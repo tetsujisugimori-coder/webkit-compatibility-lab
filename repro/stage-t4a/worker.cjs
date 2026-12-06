@@ -3,12 +3,17 @@
 const {setTimeout: delay} = require('node:timers/promises');
 const fs = require('node:fs');
 const path = require('node:path');
-const [mode, variant, target, output] = process.argv.slice(2);
+const [mode, variant, target, output, runId] = process.argv.slice(2);
 const expected = {page: 'page.close', context: 'context.close', browser: 'browser.disconnected'}[target];
 
+const {openJournal} = require('./observation.cjs');
+const emission = openJournal(path.join(output, 'emitted.jsonl'));
 let sequence = 0;
-function record(event) {
-  process.send({sequence: ++sequence, tick: Number(process.hrtime.bigint() / 1_000n), event});
+function record(event, callback) {
+  const emitted = process.hrtime.bigint();
+  const row = {sequence: ++sequence, event, emittedNs: emitted.toString(), targetId: runId + ':' + target};
+  emission.append(row);
+  process.send({...row, tick: Number(emitted / 1_000n)}, callback);
 }
 
 async function synthetic() {
@@ -16,7 +21,11 @@ async function synthetic() {
   record('close.request');
   if (variant === 'interrupted') return 3;
   await delay(5);
-  if (variant === 'normal') { record(expected); await delay(5); }
+  if (variant === 'streams') {
+    process.stdout.write('synthetic stdout\n');
+    process.stderr.write('synthetic stderr\n');
+  }
+  if (variant === 'normal' || variant === 'streams') { record(expected); await delay(5); }
   record('close.done');
   if (variant === 'late') { await delay(5); record(expected); }
   return 0;
@@ -93,7 +102,7 @@ async function control() {
     process.exitCode = await (mode === 'synthetic' ? synthetic() : control());
     if (process.exitCode === 0) {
       await new Promise((resolve, reject) => {
-        process.send({sequence: ++sequence, tick: Number(process.hrtime.bigint() / 1_000n), event: 'runner.finished'},
+        record('runner.finished',
           (error) => error ? reject(error) : resolve());
       });
     }
@@ -101,5 +110,8 @@ async function control() {
     console.error(error.stack ?? error);
     if (process.connected) record('runner.error');
     process.exitCode = 4;
-  } finally { if (process.connected) process.disconnect(); }
+  } finally {
+    emission.close();
+    if (process.connected) process.disconnect();
+  }
 })();
