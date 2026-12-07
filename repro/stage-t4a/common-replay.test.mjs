@@ -3,9 +3,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
+import {spawnSync} from 'node:child_process';
+import {createRequire} from 'node:module';
 import {test} from 'node:test';
 import {pathToFileURL} from 'node:url';
 import {replayGuardedTrial} from './common-replay.mjs';
+
+const {stage, deriveReceiptFields} = createRequire(import.meta.url)('./observation.cjs');
 
 const corePath = process.env.T4A_R6_CORE;
 const core = corePath ? await import(pathToFileURL(path.resolve(corePath))) : null;
@@ -113,3 +117,80 @@ test('guard error retains its original proof, with no scope-empty claim',
     assert.equal(report.scopeEmpty, false);
     assert.deepEqual(report.errors, ['cleanup.timeout']);
   });
+
+function stagedTrial(t, endMs, cancelled) {
+  const directory = trialFixture(t, {notification: false});
+  const trial = path.join(directory, 'trial');
+  const events = path.join(trial, 'events.jsonl');
+  const receiptFile = path.join(trial, 'receipt.json');
+  const rows = fs.readFileSync(events, 'utf8').trimEnd().split('\n').map(JSON.parse).slice(0, 2);
+  const begin = rows[0];
+  begin.observationSchema = 1;
+  const ns = (ms) => String(1_000_000_000 + ms * 1_000_000);
+  const emitted = ['close.request', 'close.done', 'runner.finished'].map((event, index) => ({
+    sequence: index + 1, event, targetId: begin.runId + ':browser', emittedNs: String((index + 1) * 1000),
+  }));
+  const received = emitted.map((row, index) => ({...row, receivedNs: ns(10 + index)}));
+  rows.push(...received.map(({sequence, ...row}) => ({...row, source: 'runner', runnerSequence: sequence,
+    tick: sequence, seenNs: row.receivedNs})));
+  if (cancelled) rows.push({source: 'supervisor', event: 'external.cancel', seenNs: ns(endMs - 1)});
+  for (const name of ['stdout', 'stderr']) {
+    rows.push({source: 'supervisor', event: 'stream.end', seenNs: ns(endMs), name, bytes: 0});
+    fs.writeFileSync(path.join(trial, name + '.log'), '');
+  }
+  rows.push({source: 'supervisor', event: 'child.close', seenNs: ns(endMs), code: 0, signal: null});
+  rows.forEach((row, index) => Object.assign(row, {runId: begin.runId, sequence: index + 1}));
+  const log = jsonl(rows);
+  fs.writeFileSync(events, log);
+  fs.writeFileSync(path.join(trial, 'emitted.jsonl'), jsonl(emitted));
+  fs.writeFileSync(path.join(trial, 'received.jsonl'), jsonl(received));
+  const capture = stage(trial);
+  fs.writeFileSync(receiptFile, JSON.stringify({...JSON.parse(fs.readFileSync(receiptFile, 'utf8')),
+    bytes: Buffer.byteLength(log), rows: rows.length, sha256: sha(log), capture,
+    ...deriveReceiptFields(rows, begin, capture)}));
+  return directory;
+}
+
+for (const [name, end, cancelled, expected] of [
+  ['ends before deadline', 259, false, ['UNKNOWN', 'NOT_TESTED', 'UNKNOWN']],
+  ['ends at deadline', 260, false, ['NOT_OBSERVED_BY_END', 'DEADLINE', 'NOT_OBSERVED_WITHIN_WINDOW']],
+  ['cancelled before deadline with later final records', 260, true, ['INTERRUPTED', 'INTERRUPTED', 'PARTIAL']],
+  ['cancelled with terminal beyond deadline', 270, true, ['INTERRUPTED', 'INTERRUPTED', 'PARTIAL']],
+]) {
+  test(name, {skip: !core}, (t) => {
+    const result = replayGuardedTrial(core, stagedTrial(t, end, cancelled), {...options, deadlineMs: 250});
+    assert.deepEqual([result.receiverWindow, result.notification, result.sourceVerdict], expected);
+    assert.equal(result.evidenceIntegrity, 'PASS');
+  });
+}
+
+test('CLI reports surviving trials, missing guard files and missing inventory directories', {skip: !core}, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 't4a-batch-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const good = path.join(root, 'complete');
+  const incomplete = path.join(root, 'missing-guard');
+  fs.cpSync(trialFixture(t), good, {recursive: true});
+  fs.cpSync(trialFixture(t), incomplete, {recursive: true});
+  fs.unlinkSync(path.join(incomplete, 'guard.jsonl'));
+  const run = () => spawnSync(process.execPath, [
+    new URL('./common-replay.mjs', import.meta.url).pathname, path.resolve(corePath),
+    root, options.commit, options.tree, '5',
+  ], {encoding: 'utf8'});
+  let result = run();
+  assert.equal(result.status, 1, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout).map((row) => row.name), ['complete', 'missing-guard']);
+  const study = path.join(root, 'study.json');
+  const writeStudy = (names) => fs.writeFileSync(study, JSON.stringify({trials: names.map(directory => ({directory}))}));
+  writeStudy(['complete', 'missing-guard', 'missing-directory']);
+  result = run();
+  assert.equal(result.status, 1, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout).map((row) => [row.name, row.evidenceIntegrity]), [
+    ['complete', 'LEGACY_UNVERIFIED'], ['missing-directory', 'PARTIAL'], ['missing-guard', 'PARTIAL'],
+  ]);
+  fs.renameSync(study, path.join(root, 'study-plan.json'));
+  assert.equal(run().status, 1);
+  writeStudy(['complete']);
+  assert.equal(run().status, 2);
+  writeStudy(['complete', 'complete']);
+  assert.equal(run().status, 2);
+});

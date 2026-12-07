@@ -72,6 +72,8 @@ Actions Reliability Labの [R6-A 固定版](https://github.com/tetsujisugimori-c
 node "$lab/common-replay.mjs" /absolute/path/to/r6a/core.ts "$evidence/study" "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')"
 ```
 
+実行前に同期保存する `study-plan.json` の `trials[].directory` を試行台帳として照合する。台帳にあるディレクトリや必須原票の欠損と、台帳外の試行は結果に残して終了コード1とする。不正な台帳や完了台帳 `study.json` との不一致は終了コード2。旧資料では `study.json` を使い、どちらもない場合は残存する試行の目印から列挙する。目印も失われた試行の有無はUNKNOWN。
+
 ## 受入範囲
 
 T5開始判定は **NO / HOLD**。正式CIと同等な依存状態、旧T3保全、正式な実行承認の確認が必要。保存要件は [中央 Issue #37](https://github.com/tetsujisugimori-coder/git-preservation-gate/issues/37) を参照。

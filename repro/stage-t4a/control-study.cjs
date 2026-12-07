@@ -145,33 +145,40 @@ async function main(guard, directory, repeat = '20') {
     throw new TypeError('expected absolute guard path, absolute new evidence dir, and 2–40 repetitions per engine');
   }
   fs.mkdirSync(directory, {mode: 0o700});
-  const trials = [];
-  const run = async (...args) => {
-    const result = await runTrial(guard, ...args);
-    trials.push(result);
-    console.log(JSON.stringify(result));
-  };
-  for (const engine of ['chromium', 'webkit']) {
-    const calibration = path.join(directory, engine + '-calibration');
-    await run(calibration, 'calibration', engine, 'browser');
-    const runtimeRef = path.join(directory, engine + '-reference.json');
-    writeJson(runtimeRef, readJson(path.join(calibration, 'trial', 'runtime.json')).inventory.reference);
-  }
+  const engines = ['chromium', 'webkit'];
+  const planned = engines.map((engine) => ({directory: engine + '-calibration',
+    mode: 'calibration', engine, target: 'browser'}));
   for (const target of ['page', 'context', 'browser']) {
-    for (const engine of ['chromium', 'webkit']) {
+    for (const engine of engines) {
       const attempts = target === 'browser' ? repetitions : 2;
       for (let number = 1; number <= attempts; number++) {
-        const id = [engine, target, number].join('-');
-        await run(path.join(directory, id), 'control', engine, target, path.join(directory, engine + '-reference.json'));
+        planned.push({directory: [engine, target, number].join('-'), mode: 'control', engine, target});
       }
     }
   }
   for (let number = 1; number <= 2; number++) {
     for (const mode of ['cancel', 'channel-loss', 'observer-loss']) {
-      for (const engine of ['chromium', 'webkit']) {
-        const id = [engine, mode, number].join('-');
-        await run(path.join(directory, id), mode, engine, 'browser', path.join(directory, engine + '-reference.json'));
+      for (const engine of engines) {
+        planned.push({directory: [engine, mode, number].join('-'), mode, engine, target: 'browser'});
       }
+    }
+  }
+  writeJson(path.join(directory, 'study-plan.json'), {trials: planned});
+  for (const folder of [directory, path.dirname(directory)]) {
+    const fd = fs.openSync(folder, 'r');
+    try { fs.fsyncSync(fd); }
+    finally { fs.closeSync(fd); }
+  }
+  const trials = [];
+  for (const item of planned) {
+    const output = path.join(directory, item.directory);
+    const runtimeRef = path.join(directory, item.engine + '-reference.json');
+    const result = await runTrial(guard, output, item.mode, item.engine, item.target,
+      item.mode === 'calibration' ? undefined : runtimeRef);
+    trials.push(result);
+    console.log(JSON.stringify(result));
+    if (item.mode === 'calibration') {
+      writeJson(runtimeRef, readJson(path.join(output, 'trial', 'runtime.json')).inventory.reference);
     }
   }
   const browserLatency = Object.fromEntries(['chromium', 'webkit'].map((engine) => [engine, distribution(trials

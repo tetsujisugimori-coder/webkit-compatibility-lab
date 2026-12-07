@@ -75,6 +75,16 @@ test('receipt missing at ingress is distinguishable from lack of worker emission
   assert.equal(analyze(primary(input), emitted, null).notification, 'UNAVAILABLE');
 });
 
+test('a terminal after the deadline cannot replace missing worker completion', () => {
+  const input = fixture();
+  input.emitted.splice(1);
+  input.received.splice(1);
+  const result = analyze(primary(input), input.emitted, input.received);
+  assert.equal(result.timing, 'UNKNOWN');
+  assert.equal(result.observation, 'PARTIAL');
+  assert.ok(result.errors.includes('WORKER_COMPLETION_UNCONFIRMED'));
+});
+
 test('09–11 streams are captured and an unfinished or mutated receipt cannot certify storage', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'staged-observation-'));
   t.after(() => fs.rmSync(root, {recursive: true, force: true}));

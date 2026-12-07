@@ -90,6 +90,16 @@ function analyze(rows, emitted, received) {
   if (observations.length > 1 || requests.length > 1) errors.push('DUPLICATE_NOTIFICATION_OR_REQUEST');
   const [notice] = observations;
   const [request] = requests;
+  const abnormal = (rows ?? []).some((row) => ['page.crash', 'runner.error', 'deadline', 'input.loss', 'child.error',
+    'observer.channel_lost', 'external.cancel', 'stream.truncated'].includes(row?.event));
+  const finished = primary.filter((row) => row.event === 'runner.finished');
+  const completions = primary.filter((row) => row.event === 'close.done');
+  const [done] = completions;
+  if (terminal?.code === 0 && (requests.length !== 1 || completions.length !== 1 || finished.length !== 1 ||
+      primary.at(-1) !== finished[0] || request.sequence >= done.sequence)) {
+    errors.push('WORKER_COMPLETION_UNCONFIRMED');
+  }
+  const complete = errors.length === 0 && !abnormal && terminal.code === 0;
   let notification = !received ? 'UNAVAILABLE' : gaps.includes('receipt') || observations.length > 1 || requests.length > 1
     ? 'UNKNOWN' : notice ? 'OBSERVED' : 'NOT_OBSERVED';
   let timing = 'UNKNOWN';
@@ -102,21 +112,13 @@ function analyze(rows, emitted, received) {
         end: point(terminal?.seenNs), boundary: 'CLEAN', deadlineMs: windowMs});
       timing = notice.sequence < request.sequence ? 'REVERSED' :
         ({AFTER: 'AFTER_DEADLINE', WITHIN: 'WITHIN_WINDOW'}[state] ?? 'UNKNOWN');
-    } else if (notification === 'NOT_OBSERVED' && clock(terminal?.seenNs) && BigInt(terminal.seenNs) >= BigInt(deadlineNs)) {
+    } else if (notification === 'NOT_OBSERVED' && complete &&
+        evaluateWindow({request: {clock: 'receiver', ns: request.receivedNs},
+          end: {clock: 'receiver', ns: terminal.seenNs}, boundary: 'CLEAN', deadlineMs: windowMs}) === 'NOT_OBSERVED_BY_END') {
       timing = 'WINDOW_ELAPSED';
     }
   }
-  const abnormal = (rows ?? []).some((row) => ['page.crash', 'runner.error', 'deadline', 'input.loss', 'child.error',
-    'observer.channel_lost', 'external.cancel', 'stream.truncated'].includes(row?.event));
-  const finished = primary.filter((row) => row.event === 'runner.finished');
-  const completions = primary.filter((row) => row.event === 'close.done');
-  const [done] = completions;
-  if (terminal?.code === 0 && (requests.length !== 1 || completions.length !== 1 || finished.length !== 1 ||
-      primary.at(-1) !== finished[0] || request.sequence >= done.sequence)) {
-    errors.push('WORKER_COMPLETION_UNCONFIRMED');
-  }
   const sourceOrder = observationOrder(request, notice, done);
-  const complete = errors.length === 0 && !abnormal && terminal.code === 0;
   return {notification, timing, deadlineNs, windowMs, sourceOrder, browserEmission: 'UNKNOWN',
     observation: complete ? 'COMPLETE' : 'PARTIAL', errors};
 }
@@ -176,7 +178,10 @@ function deriveReceiptFields(rows, begin, capture) {
   const verdict = classify(rows, controls[begin.target]);
   if (verdict.status === 'ON_TIME' && (capture.storage !== 'COMPLETE' || capture.observation !== 'COMPLETE' ||
       capture.timing !== 'WITHIN_WINDOW' || capture.sourceOrder !== 'BETWEEN_REQUEST_AND_DONE')) verdict.status = 'PARTIAL';
-  if (begin.mode !== 'synthetic' && verdict.status === 'MISSING') verdict.status = 'NOT_OBSERVED_WITHIN_WINDOW';
+  if (begin.mode !== 'synthetic' && verdict.status === 'MISSING') {
+    verdict.status = capture.storage === 'COMPLETE' && capture.observation === 'COMPLETE' && capture.timing === 'WINDOW_ELAPSED'
+      ? 'NOT_OBSERVED_WITHIN_WINDOW' : 'UNKNOWN';
+  }
   const request = rows.find((row) => row.source === 'runner' && row.event === 'close.request');
   const receive = rows.find((row) => row.source === 'runner' && row.event === controls[begin.target]);
   const closeReceiveNs = clock(request?.receivedNs) && clock(receive?.receivedNs) && receive.sequence > request.sequence &&

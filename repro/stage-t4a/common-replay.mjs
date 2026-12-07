@@ -161,8 +161,16 @@ export function replayGuardedTrial(core, directory, {commit, tree, deadlineMs = 
       capture?.observation === 'PARTIAL' ? 'INTERRUPTED' : 'UNKNOWN',
     deadlineMs,
   });
-  const uncoveredDeadline = capture && notification.coverage === 'MISSING' &&
-    (capture.storage === 'PARTIAL' || receiverWindow !== 'NOT_OBSERVED_BY_END');
+  let notificationCoverage = notification.coverage;
+  if (requests.coverage === 'PATH_ERROR' || (receipt && verification?.errors.length)) {
+    notificationCoverage = 'PATH_ERROR';
+  } else if (capture && request && notification.rows.length === 0 &&
+      ['MISSING', 'DEADLINE', 'INTERRUPTED'].includes(notificationCoverage)) {
+    notificationCoverage = receiverWindow === 'INTERRUPTED' || notificationCoverage === 'INTERRUPTED'
+      ? 'INTERRUPTED'
+      : receiverWindow === 'NOT_OBSERVED_BY_END' && verification.evidenceIntegrity === 'PASS'
+        ? 'DEADLINE' : 'NOT_TESTED';
+  }
   const runnerExit = core.observe(observed.data, plan, {source: 'supervisor', target: 'runner', type: 'runner.exit'});
   const guardEvent = (type, cardinality) => core.observe(guarded.data, guardPlan,
     {source: 'guard', target: 'owned-scope', type, cardinality});
@@ -193,8 +201,7 @@ export function replayGuardedTrial(core, directory, {commit, tree, deadlineMs = 
     observationCompletion: capture?.observation ?? 'UNKNOWN',
     stagedStorage: capture?.storage ?? 'LEGACY_UNVERIFIED',
     deadlineMs,
-    notification: requests.coverage === 'PATH_ERROR' || (receipt && verification?.errors.length) ? 'PATH_ERROR' :
-      uncoveredDeadline ? 'NOT_TESTED' : notification.coverage,
+    notification: notificationCoverage,
     firstReceivedAfterRequestNs: request && notification.rows.length === 1
       ? String(BigInt(notification.rows[0].receivedNs) - BigInt(request.receivedNs)) : null,
     observationPath: channelLost.coverage === 'OBSERVED' ? 'INTERRUPTED' :
@@ -215,20 +222,49 @@ export function replayGuardedTrial(core, directory, {commit, tree, deadlineMs = 
   };
 }
 
+function readTrialNames(evidence, filename) {
+  let study;
+  try {
+    study = JSON.parse(contract.readEvidenceFile(path.join(evidence, filename)).toString('utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+  if (!Array.isArray(study?.trials)) throw new Error('invalid study inventory');
+  const names = study.trials.map((trial) => trial?.directory);
+  if (names.length === 0 || names.some((name) =>
+    typeof name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name)) ||
+    new Set(names).size !== names.length) throw new Error('invalid or duplicate study trial identity');
+  return new Set(names);
+}
+
 async function main(corePath, evidence, commit, tree, deadline = '250') {
   if (!corePath || !evidence) {
     throw new Error('usage: common-replay.mjs R6_CORE EVIDENCE_DIRECTORY COMMIT TREE [DEADLINE_MS]');
   }
   const core = await import(pathToFileURL(path.resolve(corePath)));
-  const names = fs.readdirSync(evidence, {withFileTypes: true})
-    .filter((entry) => entry.isDirectory() && fs.existsSync(path.join(evidence, entry.name, 'guard.jsonl')))
-    .map((entry) => entry.name).sort();
+  const planned = readTrialNames(evidence, 'study-plan.json');
+  const completed = readTrialNames(evidence, 'study.json');
+  if (planned && completed && (planned.size !== completed.size || [...planned].some((name) => !completed.has(name)))) {
+    throw new Error('planned and completed trial inventories disagree');
+  }
+  const expected = planned ?? completed;
+  const found = fs.readdirSync(evidence, {withFileTypes: true})
+    .filter((entry) => entry.isDirectory() && ['guard.jsonl', 'trial'].some((marker) =>
+      fs.existsSync(path.join(evidence, entry.name, marker))))
+    .map((entry) => entry.name);
+  const names = [...new Set([...(expected ?? []), ...found])].sort();
   if (names.length === 0) throw new Error('no guarded trials found');
   const summary = names.map((name) => {
-    try { return replayGuardedTrial(core, path.join(evidence, name), {commit, tree, deadlineMs: Number(deadline)}); }
+    try {
+      if (expected && !expected.has(name)) throw new Error('trial absent from study inventory');
+      const directory = path.join(evidence, name);
+      if (!fs.lstatSync(directory).isDirectory()) throw new Error('trial directory is unavailable');
+      return replayGuardedTrial(core, directory, {commit, tree, deadlineMs: Number(deadline)});
+    }
     catch (error) {
       return {name, observerStorage: 'PATH_ERROR', guardStorage: 'UNKNOWN',
-        browserExit: 'UNKNOWN', cause: 'UNKNOWN', errors: [error.message]};
+        evidenceIntegrity: 'PARTIAL', browserExit: 'UNKNOWN', cause: 'UNKNOWN', errors: [error.message]};
     }
   });
   console.log(JSON.stringify(summary, null, 2));
