@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -17,6 +18,23 @@
 static int journal;
 static bool evidence_failed;
 static sigset_t signals;
+static const char *trial_id;
+
+static bool valid_trial_id(const char *value)
+{
+    if (strlen(value) != 36)
+        return false;
+    for (size_t i = 0; i < 36; i++) {
+        char c = value[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != '-')
+                return false;
+        } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
 
 static long long monotonic_ms(void)
 {
@@ -28,8 +46,14 @@ static long long monotonic_ms(void)
 
 static void record(const char *event, pid_t pid, int value)
 {
-    if (dprintf(journal, "{\"event\":\"%s\",\"atMs\":%lld,\"pid\":%ld,\"value\":%d}\n",
-                event, monotonic_ms(), (long)pid, value) < 0 || fdatasync(journal) < 0) {
+    long long at = monotonic_ms();
+    int written = trial_id
+        ? dprintf(journal, "{\"event\":\"%s\",\"atMs\":%lld,\"pid\":%ld,\"value\":%d,"
+                  "\"trialId\":\"%s\",\"guardPid\":%ld}\n", event, at, (long)pid, value,
+                  trial_id, (long)getpid())
+        : dprintf(journal, "{\"event\":\"%s\",\"atMs\":%lld,\"pid\":%ld,\"value\":%d}\n",
+                  event, at, (long)pid, value);
+    if (written < 0 || fdatasync(journal) < 0) {
         perror("guard journal");
         evidence_failed = true;
         // Keep supervising if the evidence disk stops accepting writes.
@@ -145,6 +169,11 @@ static int supervise(pid_t observer, long duration)
 
 int main(int argc, char **argv)
 {
+    trial_id = getenv("T4A_TRIAL_ID");
+    if (trial_id && !valid_trial_id(trial_id)) {
+        fprintf(stderr, "invalid guard trial ID\n");
+        return 2;
+    }
     char *end;
     long duration = argc > 3 ? strtol(argv[2], &end, 10) : 0;
     if (argc < 4 || duration < 20 || duration > 120000 || *end != '\0') {

@@ -15,6 +15,8 @@ M01–M08 は Chromium／WebKit × main／PR × 単独／先行条件あり。�
 
 ## Ubuntu の実ブラウザ対照
 
+現在の開始判定は HOLD。[回収設計と開始条件](RECOVERY-REVIEW.md) を満たした構成で対照を始める。
+
 Ubuntu 24.04 x64 の専用実行先で Node.js 24.22.3、Playwright 1.58.2、Chromium Headless Shell 145.0.7632.6 r1208、WebKit 26.0 r2248 を使う。対応するブラウザ配布物とシステム依存を実験用の隔離先に用意する。既知のローカル指紋を読み直し、実体が一致したときに試行を進める。
 
 ```sh
@@ -73,6 +75,8 @@ node "$lab/common-replay.mjs" /absolute/path/to/r6a/core.ts "$evidence/study" "$
 ```
 
 実行前に同期保存する `study-plan.json` の `trials[].directory` を試行台帳として照合する。台帳にあるディレクトリや必須原票の欠損と、台帳外の試行は結果に残して終了コード1とする。不正な台帳や完了台帳 `study.json` との不一致は終了コード2。旧資料では `study.json` を使い、どちらもない場合は残存する試行の目印から列挙する。目印も失われた試行の有無はUNKNOWN。
+
+`guardJournalSchema: 1` の試行台帳は、起動ごとに一意な `trialId` を持つ。ガード原票の全行と監督原票の開始行に同じ試行ID・ガードPIDを記録する。起動側の `guard-receipt.json` は両原票のサイズ・SHA-256とガードの終了コード・シグナルを記録する。再生では台帳、両原票、受領票を照合し、混在や矛盾を拒否する。新形式で起動側の受領票が欠けた場合は `RECEIPT_UNAVAILABLE` とし、ガード原票の終端から回収完了を確定しない。旧形式のガード原票は従来の投影を再生し、関連付けを `LEGACY_UNVERIFIED` と示す。`RECEIPT_MATCHED` はファイル間の整合確認で、外側の回収記録は別に必要となる。
 
 ## 受入範囲
 

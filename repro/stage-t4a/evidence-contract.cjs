@@ -5,6 +5,8 @@ const {createHash} = require('node:crypto');
 const {isDeepStrictEqual} = require('node:util');
 
 const isClock = (value) => typeof value === 'string' && /^(0|[1-9]\d{0,29})$/.test(value);
+const isTrialId = (value) => typeof value === 'string' &&
+  /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
 
 function readEvidenceFile(filename) {
   const maximum = 2 * 1024 * 1024;
@@ -73,4 +75,4 @@ function evaluateWindow({request, receive, end, boundary, deadlineMs}) {
   return 'NOT_OBSERVED_BY_END';
 }
 
-module.exports = {checkReceipt, describe, evaluateWindow, isClock, parseJournal, readEvidenceFile};
+module.exports = {checkReceipt, describe, evaluateWindow, isClock, isTrialId, parseJournal, readEvidenceFile};

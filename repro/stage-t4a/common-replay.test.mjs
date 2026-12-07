@@ -105,6 +105,89 @@ test('unlinked guard PID and a journal mutation cannot pass replay',
     assert.throws(() => replayGuardedTrial(core, directory, options), /receipt/);
   });
 
+function bindGuard(directory, trialId, guardPid = 30) {
+  const observerPath = path.join(directory, 'trial', 'events.jsonl');
+  const observerReceiptPath = path.join(directory, 'trial', 'receipt.json');
+  const guardPath = path.join(directory, 'guard.jsonl');
+  const readRows = (filename) => fs.readFileSync(filename, 'utf8').trimEnd().split('\n').map(JSON.parse);
+  const observer = readRows(observerPath);
+  Object.assign(observer[0], {guardJournalSchema: 1, guardPid});
+  const observerBytes = jsonl(observer.map((row) => ({...row, runId: trialId})));
+  const guardBytes = jsonl(readRows(guardPath).map((row) => ({...row, trialId, guardPid,
+    pid: row.event === 'scope.empty' ? guardPid : row.pid})));
+  const describe = (bytes) => ({bytes: Buffer.byteLength(bytes), sha256: sha(bytes)});
+  const observerReceipt = JSON.parse(fs.readFileSync(observerReceiptPath));
+  fs.writeFileSync(observerPath, observerBytes);
+  fs.writeFileSync(guardPath, guardBytes);
+  fs.writeFileSync(observerReceiptPath, JSON.stringify({...observerReceipt, ...describe(observerBytes), runId: trialId}));
+  const receipt = {schema: 1, trialId, guardPid, exitCode: 0, signal: null,
+    guard: describe(guardBytes), observer: describe(observerBytes)};
+  const receiptPath = path.join(directory, 'guard-receipt.json');
+  fs.writeFileSync(receiptPath, JSON.stringify(receipt));
+  return {guardPath, guardBytes, receiptPath, receipt};
+}
+
+const boundTrialId = '12345678-90ab-cdef-0123-456789abcdef';
+
+test('versioned guard association rejects swapped journals even with the same observer PID', {skip: !core}, (t) => {
+  const first = trialFixture(t);
+  const second = trialFixture(t);
+  const a = bindGuard(first, boundTrialId);
+  const b = bindGuard(second, boundTrialId.replace(/^1/, '2'));
+  const replay = () => replayGuardedTrial(core, first, {...options, plannedTrialId: boundTrialId});
+  assert.equal(replay().guardAssociation, 'RECEIPT_MATCHED');
+  assert.equal(replay().scopeEmpty, true);
+  fs.copyFileSync(b.guardPath, a.guardPath);
+  assert.throws(replay, /trial association mismatch/);
+  fs.writeFileSync(a.guardPath, a.guardBytes.replace('"value":-9', '"value":-8'));
+  assert.throws(replay, /guard source receipt mismatch/);
+  fs.writeFileSync(a.guardPath, a.guardBytes.replace('"event":"scope.empty","pid":30', '"event":"scope.empty","pid":32'));
+  assert.throws(replay, /trial association mismatch/);
+});
+
+test('versioned guard journal without a source receipt or matching exit cannot establish scope completion',
+  {skip: !core}, (t) => {
+    const directory = trialFixture(t);
+    const {receiptPath, receipt} = bindGuard(directory, boundTrialId);
+    const replay = () => replayGuardedTrial(core, directory, options);
+    fs.unlinkSync(receiptPath);
+    let result = replay();
+    assert.equal(result.guardAssociation, 'RECEIPT_UNAVAILABLE');
+    assert.equal(result.scopeEmpty, false);
+    assert.equal(result.evidenceIntegrity, 'PARTIAL');
+    fs.writeFileSync(receiptPath, JSON.stringify({...receipt, exitCode: null, signal: 'SIGKILL'}));
+    result = replay();
+    assert.equal(result.scopeEmpty, false);
+    assert(result.errors.includes('GUARD_EXIT_MISMATCH'));
+    fs.writeFileSync(receiptPath, 'null');
+    assert.throws(replay, /guard source receipt mismatch/);
+    assert.throws(() => replayGuardedTrial(core, directory, {...options, plannedTrialId: boundTrialId.replace(/^1/, '2')}),
+      /trial association mismatch/);
+  });
+
+test('a versioned study detects replaced, missing and duplicate plan IDs', {skip: !core}, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 't4a-study-bound-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const trial = {directory: 'first', trialId: boundTrialId};
+  fs.cpSync(trialFixture(t), path.join(root, trial.directory), {recursive: true});
+  bindGuard(path.join(root, trial.directory), boundTrialId);
+  const plan = (trials) => JSON.stringify({guardJournalSchema: 1, trials});
+  const writePlan = (trials) => fs.writeFileSync(path.join(root, 'study-plan.json'), plan(trials));
+  const replay = () => spawnSync(process.execPath, [new URL('./common-replay.mjs', import.meta.url).pathname,
+    corePath, root, options.commit, options.tree], {encoding: 'utf8'});
+  writePlan([trial]);
+  assert.equal(replay().status, 0);
+  writePlan([{directory: 'first', trialId: boundTrialId.replace(/^1/, '2')}]);
+  assert.equal(replay().status, 1);
+  writePlan([{directory: 'first'}]);
+  assert.match(replay().stderr, /invalid or duplicate planned guard trial ID/);
+  writePlan([trial, {...trial, directory: 'second'}]);
+  assert.match(replay().stderr, /invalid or duplicate planned guard trial ID/);
+  writePlan([trial]);
+  fs.writeFileSync(path.join(root, 'study.json'), plan([{...trial, trialId: boundTrialId.replace(/^1/, '2')}]));
+  assert.match(replay().stderr, /planned and completed guard trial IDs disagree/);
+});
+
 test('guard error retains its original proof, with no scope-empty claim',
   {skip: !core}, (t) => {
     const directory = trialFixture(t);

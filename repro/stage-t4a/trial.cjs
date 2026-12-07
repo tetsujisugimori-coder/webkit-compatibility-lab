@@ -5,6 +5,7 @@ const path = require('node:path');
 const {fork} = require('node:child_process');
 const {createHash, randomUUID} = require('node:crypto');
 
+const {isTrialId} = require('./evidence-contract.cjs');
 const {classify, deriveReceiptFields, limit, openJournal, schema: observationSchema, stage} = require('./observation.cjs');
 
 const controls = {page: 'page.close', context: 'context.close', browser: 'browser.disconnected'};
@@ -40,13 +41,15 @@ async function run(mode, engineOrScenario, target, output, {deadlineMs = 30_000}
   if (guarded && (process.platform !== 'linux' || process.env.T4A_GUARD_PID !== String(process.ppid))) {
     throw new Error('real browser controls require the Linux guard launcher');
   }
+  const trialId = guarded ? process.env.T4A_TRIAL_ID : undefined;
+  if (trialId !== undefined && !isTrialId(trialId)) throw new Error('invalid guard trial ID');
   fs.mkdirSync(output, {mode: 0o700});
   const eventPath = path.join(output, 'events.jsonl');
   const file = openJournal(eventPath);
   const ingress = openJournal(path.join(output, 'received.jsonl'));
   let ingressCount = 0;
   const rows = [];
-  const runId = randomUUID();
+  const runId = trialId ?? randomUUID();
   let runnerSequence = 0;
   let previousTick = -1;
   let rejecting = false;
@@ -109,7 +112,9 @@ async function run(mode, engineOrScenario, target, output, {deadlineMs = 30_000}
   const cancel = () => stop('external.cancel', 'EXTERNAL_SIGTERM');
   const closeStreams = [];
   try {
-    append('supervisor', 'trial.begin', {mode, engineOrScenario, target, observationSchema, platform: process.platform, node: process.version, pid: process.pid});
+    append('supervisor', 'trial.begin', {mode, engineOrScenario, target, observationSchema,
+      platform: process.platform, node: process.version, pid: process.pid,
+      ...(trialId && {guardJournalSchema: 1, guardPid: process.ppid})});
     syncDirectory(output);
     syncDirectory(path.dirname(output));
     if (guarded) {
