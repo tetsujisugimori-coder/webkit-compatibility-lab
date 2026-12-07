@@ -235,7 +235,7 @@ function readTrialNames(evidence, filename) {
   if (names.length === 0 || names.some((name) =>
     typeof name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name)) ||
     new Set(names).size !== names.length) throw new Error('invalid or duplicate study trial identity');
-  return new Set(names);
+  return new Map(study.trials.map((trial) => [trial.directory, trial]));
 }
 
 async function main(corePath, evidence, commit, tree, deadline = '250') {
@@ -245,7 +245,7 @@ async function main(corePath, evidence, commit, tree, deadline = '250') {
   const core = await import(pathToFileURL(path.resolve(corePath)));
   const planned = readTrialNames(evidence, 'study-plan.json');
   const completed = readTrialNames(evidence, 'study.json');
-  if (planned && completed && (planned.size !== completed.size || [...planned].some((name) => !completed.has(name)))) {
+  if (planned && completed && (planned.size !== completed.size || [...planned.keys()].some((name) => !completed.has(name)))) {
     throw new Error('planned and completed trial inventories disagree');
   }
   const expected = planned ?? completed;
@@ -253,20 +253,35 @@ async function main(corePath, evidence, commit, tree, deadline = '250') {
     .filter((entry) => entry.isDirectory() && ['guard.jsonl', 'trial'].some((marker) =>
       fs.existsSync(path.join(evidence, entry.name, marker))))
     .map((entry) => entry.name);
-  const names = [...new Set([...(expected ?? []), ...found])].sort();
+  const names = [...new Set([...(expected?.keys() ?? []), ...found])].sort();
   if (names.length === 0) throw new Error('no guarded trials found');
   const summary = names.map((name) => {
     try {
       if (expected && !expected.has(name)) throw new Error('trial absent from study inventory');
       const directory = path.join(evidence, name);
       if (!fs.lstatSync(directory).isDirectory()) throw new Error('trial directory is unavailable');
-      return replayGuardedTrial(core, directory, {commit, tree, deadlineMs: Number(deadline)});
+      const result = replayGuardedTrial(core, directory, {commit, tree, deadlineMs: Number(deadline)});
+      const declared = expected?.get(name);
+      if (declared && ['mode', 'engine', 'target'].some((key) =>
+        Object.hasOwn(declared, key) && declared[key] !== result[key])) throw new Error('trial metadata disagrees with inventory');
+      return result;
     }
     catch (error) {
       return {name, observerStorage: 'PATH_ERROR', guardStorage: 'UNKNOWN',
         evidenceIntegrity: 'PARTIAL', browserExit: 'UNKNOWN', cause: 'UNKNOWN', errors: [error.message]};
     }
   });
+  const runCounts = new Map();
+  for (const trial of summary) {
+    const id = trial.identity?.executionId;
+    if (id) runCounts.set(id, (runCounts.get(id) ?? 0) + 1);
+  }
+  for (const trial of summary) {
+    if (runCounts.get(trial.identity?.executionId) > 1) {
+      trial.evidenceIntegrity = 'PARTIAL';
+      trial.errors.push('DUPLICATE_TRIAL_RUN_ID');
+    }
+  }
   console.log(JSON.stringify(summary, null, 2));
   if (summary.some((trial) => trial.errors.length > 0 || trial.evidenceIntegrity === 'PARTIAL')) process.exitCode = 1;
 }

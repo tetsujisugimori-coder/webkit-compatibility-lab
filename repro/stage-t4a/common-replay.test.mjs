@@ -193,4 +193,17 @@ test('CLI reports surviving trials, missing guard files and missing inventory di
   assert.equal(run().status, 2);
   writeStudy(['complete', 'complete']);
   assert.equal(run().status, 2);
+  fs.rmSync(study);
+  const plan = path.join(root, 'study-plan.json');
+  fs.rmSync(plan);
+  fs.copyFileSync(path.join(good, 'guard.jsonl'), path.join(incomplete, 'guard.jsonl'));
+  writeStudy(['complete', 'missing-guard']);
+  result = run();
+  assert.equal(result.status, 1, result.stderr);
+  assert.ok(JSON.parse(result.stdout).every((row) => row.evidenceIntegrity === 'PARTIAL' &&
+    row.errors.includes('DUPLICATE_TRIAL_RUN_ID')));
+  fs.writeFileSync(study, JSON.stringify({trials: [{directory: 'complete', engine: 'chromium'}, {directory: 'missing-guard'}]}));
+  result = run();
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(JSON.parse(result.stdout)[0].errors[0], /metadata disagrees/);
 });
