@@ -7,7 +7,7 @@ import {spawnSync} from 'node:child_process';
 import {createRequire} from 'node:module';
 import {test} from 'node:test';
 import {pathToFileURL} from 'node:url';
-import {replayGuardedTrial} from './common-replay.mjs';
+import {replayGuardedTrial, replayStudy} from './common-replay.mjs';
 
 const {stage, deriveReceiptFields} = createRequire(import.meta.url)('./observation.cjs');
 
@@ -105,23 +105,28 @@ test('unlinked guard PID and a journal mutation cannot pass replay',
     assert.throws(() => replayGuardedTrial(core, directory, options), /receipt/);
   });
 
-function bindGuard(directory, trialId, guardPid = 30) {
+function bindGuard(directory, trialId, guardPid = 30, acquisition) {
   const observerPath = path.join(directory, 'trial', 'events.jsonl');
   const observerReceiptPath = path.join(directory, 'trial', 'receipt.json');
   const guardPath = path.join(directory, 'guard.jsonl');
   const readRows = (filename) => fs.readFileSync(filename, 'utf8').trimEnd().split('\n').map(JSON.parse);
   const observer = readRows(observerPath);
   Object.assign(observer[0], {guardJournalSchema: 1, guardPid});
-  const observerBytes = jsonl(observer.map((row) => ({...row, runId: trialId})));
+  observer.forEach((row) => { row.runId = trialId; });
+  const observerBytes = jsonl(observer);
   const guardBytes = jsonl(readRows(guardPath).map((row) => ({...row, trialId, guardPid,
     pid: row.event === 'scope.empty' ? guardPid : row.pid})));
   const describe = (bytes) => ({bytes: Buffer.byteLength(bytes), sha256: sha(bytes)});
   const observerReceipt = JSON.parse(fs.readFileSync(observerReceiptPath));
   fs.writeFileSync(observerPath, observerBytes);
   fs.writeFileSync(guardPath, guardBytes);
+  if (observer[0].observationSchema === 1) {
+    const capture = stage(path.dirname(observerPath));
+    Object.assign(observerReceipt, {capture, ...deriveReceiptFields(observer, observer[0], capture)});
+  }
   fs.writeFileSync(observerReceiptPath, JSON.stringify({...observerReceipt, ...describe(observerBytes), runId: trialId}));
   const receipt = {schema: 1, trialId, guardPid, exitCode: 0, signal: null,
-    guard: describe(guardBytes), observer: describe(observerBytes)};
+    guard: describe(guardBytes), observer: describe(observerBytes), acquisition};
   const receiptPath = path.join(directory, 'guard-receipt.json');
   fs.writeFileSync(receiptPath, JSON.stringify(receipt));
   return {guardPath, guardBytes, receiptPath, receipt};
@@ -176,7 +181,7 @@ test('a versioned study detects replaced, missing and duplicate plan IDs', {skip
   const replay = () => spawnSync(process.execPath, [new URL('./common-replay.mjs', import.meta.url).pathname,
     corePath, root, options.commit, options.tree], {encoding: 'utf8'});
   writePlan([trial]);
-  assert.equal(replay().status, 0);
+  assert.equal(replay().status, 1, 'ID validity alone cannot establish complete evidence');
   writePlan([{directory: 'first', trialId: boundTrialId.replace(/^1/, '2')}]);
   assert.equal(replay().status, 1);
   writePlan([{directory: 'first'}]);
@@ -201,16 +206,18 @@ test('guard error retains its original proof, with no scope-empty claim',
     assert.deepEqual(report.errors, ['cleanup.timeout']);
   });
 
-function stagedTrial(t, endMs, cancelled) {
+function stagedTrial(t, endMs, cancelled, runId, withNotification = false) {
   const directory = trialFixture(t, {notification: false});
   const trial = path.join(directory, 'trial');
   const events = path.join(trial, 'events.jsonl');
   const receiptFile = path.join(trial, 'receipt.json');
   const rows = fs.readFileSync(events, 'utf8').trimEnd().split('\n').map(JSON.parse).slice(0, 2);
   const begin = rows[0];
+  if (runId !== undefined) begin.runId = runId;
   begin.observationSchema = 1;
   const ns = (ms) => String(1_000_000_000 + ms * 1_000_000);
-  const emitted = ['close.request', 'close.done', 'runner.finished'].map((event, index) => ({
+  const expectedEvents = ['close.request', ...(withNotification ? ['browser.disconnected'] : []), 'close.done', 'runner.finished'];
+  const emitted = expectedEvents.map((event, index) => ({
     sequence: index + 1, event, targetId: begin.runId + ':browser', emittedNs: String((index + 1) * 1000),
   }));
   const received = emitted.map((row, index) => ({...row, receivedNs: ns(10 + index)}));
@@ -289,4 +296,90 @@ test('CLI reports surviving trials, missing guard files and missing inventory di
   result = run();
   assert.equal(result.status, 1, result.stderr);
   assert.match(JSON.parse(result.stdout)[0].errors[0], /metadata disagrees/);
+});
+
+const revision = {head: options.commit, tree: options.tree};
+function studyFixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 't4a-provenance-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const planned = {directory: 'first', trialId: boundTrialId, mode: 'control', engine: 'webkit', target: 'browser'};
+  const trialDir = path.join(root, planned.directory);
+  fs.cpSync(stagedTrial(t, 260, false, boundTrialId, true), trialDir, {recursive: true});
+  const descriptor = {bytes: 4, sha256: 'd'.repeat(64)};
+  const sources = Object.fromEntries(['control-study.cjs', 'environment-fingerprint.cjs', 'environment.cjs',
+    'evidence-contract.cjs', 'execution-source.cjs', 'guard.c', 'observation.cjs', 'trial.cjs', 'worker.cjs']
+    .map((name) => [name, descriptor]));
+  const snapshot = {revision, workspace: sources, indexed: sources, guardBinary: descriptor};
+  const acquisition = {schema: 1, issuer: 'webkit-t4a-study-launcher', executionId: boundTrialId, before: snapshot, after: snapshot,
+    observerRecorder: {observationSchema: 1, guardJournalSchema: 1, observer: descriptor, recorder: descriptor}};
+  const binding = bindGuard(trialDir, boundTrialId, 30, acquisition);
+  const completed = {...planned, guardExit: 0, observerExit: 0, adopted: 1,
+    verdict: 'ON_TIME', closeReceiveNs: '1000000', remainingObservedIdentities: 0, browserExitCause: 'UNKNOWN'};
+  const write = (file, trials, plannedRevision = revision) => fs.writeFileSync(path.join(root, file),
+    JSON.stringify({guardJournalSchema: 1, plannedRevision, trials}));
+  write('study-plan.json', [planned]);
+  write('study.json', [completed]);
+  return {root, planned, completed, trialDir, write, ...binding, replay: (override) =>
+    replayStudy(core, root, {...options, deadlineMs: 250, ...override})};
+}
+
+test('a complete current-format study separates the version claim from source use', {skip: !core}, (t) => {
+  const {replay} = studyFixture(t);
+  const {batch, trials: [trial]} = replay();
+  assert.deepEqual([batch.status, batch.coverage, trial.evidenceIntegrity, trial.provenance.status],
+    ['PASS', 'PASS', 'PASS', 'PASS']);
+  assert.equal(trial.provenance.actualLoadedSource, 'UNKNOWN');
+  for (const key of ['commit', 'tree']) {
+    const mismatch = replay({[key]: 'e'.repeat(40)});
+    assert.equal(mismatch.batch.status, 'PARTIAL');
+    assert.equal(mismatch.trials[0].provenance.status, 'FAIL');
+    assert.deepEqual(mismatch.trials[0].provenance.acquiredRevision, revision);
+  }
+});
+
+test('new batches without a start plan retain individual evidence without claiming coverage', {skip: !core}, (t) => {
+  const {root, replay} = studyFixture(t);
+  fs.unlinkSync(path.join(root, 'study-plan.json'));
+  for (const removedCompletion of [false, true]) {
+    if (removedCompletion) fs.unlinkSync(path.join(root, 'study.json'));
+    const {batch, trials: [trial]} = replay();
+    assert.deepEqual([batch.status, batch.coverage, batch.planned, trial.evidenceIntegrity, trial.provenance.status],
+      ['PARTIAL', 'UNKNOWN', null, 'PASS', 'UNKNOWN']);
+  }
+});
+
+test('missing trials remain listed even when no originals were acquired', {skip: !core}, (t) => {
+  const {planned, completed, write, trialDir, replay} = studyFixture(t);
+  const missing = {...planned, directory: 'missing', trialId: boundTrialId.replace(/^1/, '2')};
+  write('study-plan.json', [planned, missing]);
+  write('study.json', [completed]);
+  let {batch, trials} = replay();
+  assert.deepEqual([batch.status, batch.missing, batch.verified, batch.output],
+    ['PARTIAL', ['missing'], ['first'], ['first', 'missing']]);
+  assert.equal(trials[0].evidenceIntegrity, 'PASS');
+  fs.rmSync(trialDir, {recursive: true});
+  ({batch, trials} = replay());
+  assert.deepEqual([batch.status, batch.acquired, batch.missing], ['PARTIAL', [], ['first', 'missing']]);
+  assert(trials.every((trial) => trial.evidenceIntegrity === 'PARTIAL'));
+});
+
+test('current-format conditions, completion and acquisition evidence are independently checked', {skip: !core}, (t) => {
+  const {planned, completed, write, replay, receipt, receiptPath} = studyFixture(t);
+  write('study-plan.json', [{...planned, mode: undefined}]);
+  assert(replay().trials[0].inventoryErrors.includes('PLAN_INCOMPLETE_TRIAL_CONDITIONS'));
+  write('study-plan.json', [planned]);
+  write('study.json', [{...completed, mode: 'observer-loss', guardExit: 137}]);
+  assert.deepEqual(replay().trials[0].inventoryErrors, ['COMPLETION_TRIAL_CONDITIONS_MISMATCH', 'COMPLETION_OUTCOME_MISMATCH']);
+  write('study.json', [completed]);
+  fs.writeFileSync(receiptPath, JSON.stringify({...receipt, acquisition: undefined}));
+  let result = replay();
+  assert.deepEqual([result.batch.status, result.trials[0].provenance.status], ['PARTIAL', 'UNKNOWN']);
+  const altered = JSON.parse(JSON.stringify(receipt));
+  altered.acquisition.after.workspace['guard.c'] = {bytes: 5, sha256: 'e'.repeat(64)};
+  fs.writeFileSync(receiptPath, JSON.stringify(altered));
+  result = replay();
+  assert.deepEqual([result.batch.status, result.trials[0].provenance.sourceSnapshot], ['PARTIAL', 'FAIL']);
+  fs.writeFileSync(receiptPath, JSON.stringify({...receipt, acquisition: {...receipt.acquisition, issuer: 'other'}}));
+  result = replay();
+  assert.deepEqual([result.batch.status, result.trials[0].provenance.reason], ['PARTIAL', 'ACQUISITION_ISSUER_MISMATCH']);
 });

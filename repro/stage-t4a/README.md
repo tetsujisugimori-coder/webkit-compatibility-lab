@@ -71,12 +71,14 @@ node "$lab/environment.cjs" --compare-ci "$evidence/local.json" "$evidence/ci-re
 Actions Reliability Labの [R6-A 固定版](https://github.com/tetsujisugimori-coder/github-actions-reliability-lab/tree/cac3f45388880ef3bb84afe4507c47efa1f149b1/supplement/r6a) を取得し、コアを変更せずに既存原票を再生する。
 
 ```sh
-node "$lab/common-replay.mjs" /absolute/path/to/r6a/core.ts "$evidence/study" "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')"
+node "$lab/common-replay.mjs" /absolute/path/to/r6a/core.ts "$evidence/study" "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" --summary
 ```
 
-実行前に同期保存する `study-plan.json` の `trials[].directory` を試行台帳として照合する。台帳にあるディレクトリや必須原票の欠損と、台帳外の試行は結果に残して終了コード1とする。不正な台帳や完了台帳 `study.json` との不一致は終了コード2。旧資料では `study.json` を使い、どちらもない場合は残存する試行の目印から列挙する。目印も失われた試行の有無はUNKNOWN。
+`--summary` はバッチ判定と各試行の配列を返す。省略時は従来の各試行の配列を返す。新形式は実行前に同期保存した `study-plan.json` を予定集合とし、取得・照合・出力の集合を比較する。完了台帳 `study.json` の種別・エンジン・対象・終了結果を実際の原票・受領票に照合する。欠損・不整合がある場合のバッチは `PARTIAL`、終了1。起動前台帳がなければ網羅性 `UNKNOWN` とし、取得できた個別原票の結果を表示する。終了2は構文、形式、解析不能な台帳等の入力エラーに使う。旧資料の列挙と再生は `LEGACY_UNVERIFIED` で維持する。
 
 `guardJournalSchema: 1` の試行台帳は、起動ごとに一意な `trialId` を持つ。ガード原票の全行と監督原票の開始行に同じ試行ID・ガードPIDを記録する。起動側の `guard-receipt.json` は両原票のサイズ・SHA-256とガードの終了コード・シグナルを記録する。再生では台帳、両原票、受領票を照合し、混在や矛盾を拒否する。新形式で起動側の受領票が欠けた場合は `RECEIPT_UNAVAILABLE` とし、ガード原票の終端から回収完了を確定しない。旧形式のガード原票は従来の投影を再生し、関連付けを `LEGACY_UNVERIFIED` と示す。`RECEIPT_MATCHED` はファイル間の整合確認で、外側の回収記録は別に必要となる。
+
+起動前台帳には計画版のHEADとtreeを記録する。ガード受領票の `acquisition` には別に採取前後のcheckout版、対象ソースの作業ファイルとGit内原バイトのサイズ・ハッシュ、ガード実行ファイル、観測器・記録器の情報を記録する。再生時の引数は照合相手と共通スキーマへの投影に使う。採取時記録を欠く原票の取得版は `UNKNOWN`。採取時のスナップショットの一致は実読込みや意味的利用の証明とは別で、`actualLoadedSource` は `UNKNOWN`。再生器の照合用ハッシュ、独立審査版、Git統合候補は各工程で別に記録する。
 
 ## 受入範囲
 

@@ -7,6 +7,7 @@ const {spawn} = require('node:child_process');
 const {createHash, randomUUID} = require('node:crypto');
 const {setTimeout: delay} = require('node:timers/promises');
 const {describe, readEvidenceFile} = require('./evidence-contract.cjs');
+const {captureSnapshot, checkoutRevision, issuer} = require('./execution-source.cjs');
 
 function rows(file) {
   return fs.readFileSync(file, 'utf8').trimEnd().split('\n').map(JSON.parse);
@@ -58,6 +59,7 @@ async function runTrial(guard, output, {mode, engine, target, trialId}, runtimeR
   const trial = path.join(output, 'trial');
   const logPath = path.join(trial, 'events.jsonl');
   const guardPath = path.join(output, 'guard.jsonl');
+  const before = captureSnapshot(guard);
   const launcherLog = fs.openSync(output + '.console.log', 'wx', 0o600);
   let result;
   const proc = spawn(guard, [output, '16000', process.execPath, path.join(__dirname, 'trial.cjs'), mode, engine, target, trial], {
@@ -85,6 +87,9 @@ async function runTrial(guard, output, {mode, engine, target, trialId}, runtimeR
     schema: 1, trialId, guardPid: proc.pid,
     guard: describe(readEvidenceFile(guardPath)), observer: describe(readEvidenceFile(logPath)),
     exitCode: result.code, signal: result.signal,
+    acquisition: {schema: 1, issuer, executionId: trialId, before, after: captureSnapshot(guard),
+      observerRecorder: {observationSchema: 1, guardJournalSchema: 1,
+        observer: before.workspace['trial.cjs'], recorder: before.workspace['observation.cjs']}},
   });
   syncDirectory(output);
   const evidence = rows(logPath);
@@ -177,7 +182,8 @@ async function main(guard, directory, repeat = '20') {
     }
   }
   for (const item of planned) item.trialId = randomUUID();
-  writeJson(path.join(directory, 'study-plan.json'), {guardJournalSchema: 1, trials: planned});
+  const plannedRevision = checkoutRevision();
+  writeJson(path.join(directory, 'study-plan.json'), {guardJournalSchema: 1, plannedRevision, trials: planned});
   syncDirectory(directory);
   syncDirectory(path.dirname(directory));
   const trials = [];
@@ -195,7 +201,8 @@ async function main(guard, directory, repeat = '20') {
   const browserLatency = Object.fromEntries(['chromium', 'webkit'].map((engine) => [engine, distribution(trials
     .filter((item) => item.mode === 'control' && item.engine === engine && item.target === 'browser')
     .map(({closeReceiveNs}) => Number(closeReceiveNs) / 1e6))]));
-  writeJson(path.join(directory, 'study.json'), {guardJournalSchema: 1, clock: 'OBSERVER_RECEIVE_MONOTONIC', browserLatency, trials});
+  writeJson(path.join(directory, 'study.json'), {guardJournalSchema: 1, plannedRevision,
+    clock: 'OBSERVER_RECEIVE_MONOTONIC', browserLatency, trials});
   syncDirectory(directory);
 }
 

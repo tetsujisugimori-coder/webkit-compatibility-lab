@@ -1,5 +1,6 @@
 import observation from './observation.cjs';
 import contract from './evidence-contract.cjs';
+import executionSource from './execution-source.cjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
@@ -48,6 +49,10 @@ function guardAssociation(directory, begin, guard, observer, plannedTrialId) {
     Object.hasOwn(begin, 'guardPid') || receipt !== undefined ||
     guard.rows.some((row) => Object.hasOwn(row, 'trialId') || Object.hasOwn(row, 'guardPid'));
   if (!bound) return {status: 'LEGACY_UNVERIFIED', receipt: null};
+  if ((Object.hasOwn(begin, 'guardJournalSchema') && begin.guardJournalSchema !== 1) ||
+      (receipt && Object.hasOwn(receipt, 'schema') && receipt.schema !== 1)) {
+    throw new Error('unsupported guard evidence schema');
+  }
   if (begin.guardJournalSchema !== 1 || !contract.isTrialId(begin.runId) ||
       (plannedTrialId !== undefined && plannedTrialId !== begin.runId) ||
       !isPid(begin.guardPid) || begin.guardPid === begin.pid ||
@@ -147,7 +152,8 @@ function projectGuard(core, input, plan, observerPid) {
   return {...replayProjection(core, plan, projection, terminals.length === 1 && errors.length === 0), errors};
 }
 
-export function replayGuardedTrial(core, directory, {commit, tree, deadlineMs = 250, plannedTrialId}) {
+export function replayGuardedTrial(core, directory, {commit, tree, deadlineMs = 250, plannedTrialId,
+  plannedRevision, replayer = null}) {
   if (!isSha(commit, 40) || !isSha(tree, 40) || !Number.isSafeInteger(deadlineMs) || deadlineMs < 1) {
     throw new Error('commit, tree and positive whole-millisecond deadline required');
   }
@@ -160,7 +166,16 @@ export function replayGuardedTrial(core, directory, {commit, tree, deadlineMs = 
     throw new Error('observer trial start is missing or malformed');
   }
   const association = guardAssociation(directory, begin, guard, observer, plannedTrialId);
+  if (begin.observationSchema !== undefined && begin.observationSchema !== observation.schema) {
+    throw new Error('unsupported observer journal schema');
+  }
   const verification = observation.verifyReceipt(path.join(directory, 'trial'), begin, receipt, observer.bytes);
+  const format = association.status === 'LEGACY_UNVERIFIED' ? 'LEGACY_UNVERIFIED' :
+    begin.observationSchema === undefined ? 'MIXED_INCOMPLETE' :
+      !association.receipt || verification?.evidenceIntegrity !== 'PASS' ? 'VERSIONED_INCOMPLETE' : 'VERSIONED';
+  const provenance = executionSource.reviewAcquisition(association.receipt?.acquisition, {
+    id: begin.runId, planned: plannedRevision, requested: {head: commit, tree},
+  });
   const capture = verification?.capture;
   const completeReceipt = capture?.storage === 'PARTIAL' ? null : receipt;
   const fingerprints = observer.rows.filter(({source, event}) => source === 'supervisor' && event === 'environment.checked');
@@ -210,6 +225,8 @@ export function replayGuardedTrial(core, directory, {commit, tree, deadlineMs = 
   const channelLost = observerEvent('observer.channel_lost');
   const scope = guardEvent('scope.empty');
   const observerExit = guardEvent('observer.exit');
+  const adopted = guardEvent('adopted.exit', 'many').rows;
+  const worker = observer.rows.find(({source, event}) => source === 'supervisor' && event === 'child.spawn');
   const exit = observerExit.rows[0]?.payload.value;
   const guardExitMatches = association.status === 'LEGACY_UNVERIFIED' ||
     (association.receipt?.signal === null && association.receipt.exitCode !== 125 &&
@@ -217,12 +234,16 @@ export function replayGuardedTrial(core, directory, {commit, tree, deadlineMs = 
   const scopeEmpty = scope.coverage === 'OBSERVED' && guardExitMatches;
   const guardSourceErrors = association.status === 'RECEIPT_UNAVAILABLE' ? ['GUARD_SOURCE_RECEIPT_UNAVAILABLE'] :
     scope.coverage === 'OBSERVED' && !guardExitMatches ? ['GUARD_EXIT_MISMATCH'] : [];
+  if (format === 'MIXED_INCOMPLETE') guardSourceErrors.push('MIXED_OBSERVATION_FORMAT');
   const operationOutcome = observer.rows.some((row) => row.source === 'runner' && row.event === 'runner.error')
     ? 'FAIL' : capture?.observation === 'COMPLETE' && verification.evidenceIntegrity === 'PASS' &&
       !observed.data.errors.length ? 'PASS' : 'UNKNOWN';
   return {
     name, mode: begin.mode, engine: begin.engineOrScenario, target: begin.target,
-    identity, observerSha256: observer.sha256, guardSha256: guard.sha256,
+    identity, format,
+    provenance: {...provenance, plannedRevision: plannedRevision ?? null, requestedRevision: {head: commit, tree},
+      replayer, projectionIdentityOnly: true},
+    observerSha256: observer.sha256, guardSha256: guard.sha256,
     observerProjectionSha256: observed.sha256, guardProjectionSha256: guarded.sha256,
     observerStorage: observed.data.storage, guardStorage: guarded.data.storage,
     guardTerminalBasis: scopeEmpty ? 'source-journal-scope.empty' : 'UNKNOWN',
@@ -234,6 +255,7 @@ export function replayGuardedTrial(core, directory, {commit, tree, deadlineMs = 
     sourceVerdict: verification?.evidenceIntegrity === 'PASS' && !observed.data.errors.length
       ? verification.derived.verdict.status : 'UNKNOWN',
     reportedSourceVerdict: receipt?.verdict?.status ?? 'UNKNOWN',
+    observerReceiptPresent: receipt !== null,
     byteIntegrity: verification?.byteIntegrity ?? 'LEGACY_UNVERIFIED',
     observerEvidenceIntegrity: observed.data.errors.length ? 'PARTIAL' : verification?.evidenceIntegrity ?? 'LEGACY_UNVERIFIED',
     evidenceIntegrity: guardSourceErrors.length || (verification && (observed.data.errors.length ||
@@ -254,18 +276,28 @@ export function replayGuardedTrial(core, directory, {commit, tree, deadlineMs = 
       code: runnerExit.rows[0].payload.code, signal: runnerExit.rows[0].payload.signal,
     } : 'UNKNOWN',
     observerExit: observerExit.coverage === 'OBSERVED' ? observerExit.rows[0].payload.value : 'UNKNOWN',
+    guardExit: association.receipt ? association.receipt.exitCode : 'UNKNOWN',
+    validatedCloseReceiveNs: verification?.evidenceIntegrity === 'PASS' ? verification.derived.closeReceiveNs : null,
     externalCancel: guardEvent('external.cancel').coverage,
     observerCancel: observerEvent('external.cancel').coverage,
+    channelLoss: channelLost.coverage,
     guardDeadline: guardEvent('guard.deadline').coverage,
     observerFixtureStop: guardEvent('observer.force_fixture').coverage,
     observerDeadline: observerEvent('deadline').coverage,
     scopeEmpty,
-    adoptedExits: guardEvent('adopted.exit', 'many').rows.length,
+    adoptedExits: adopted.length,
+    adoptedWorker: isPid(worker?.pid) && adopted.some(({payload}) => payload.pid === worker.pid),
+    crashObserved: observer.rows.some(({source, event}) => source === 'runner' && event === 'page.crash'),
     browserExit: 'UNKNOWN', cause: 'UNKNOWN',
   };
 }
 
-function readTrialNames(evidence, filename) {
+const plannedKeys = ['mode', 'engine', 'target'];
+const modes = new Set(['control', 'calibration', 'cancel', 'channel-loss', 'observer-loss']);
+const validConditions = (trial) => modes.has(trial.mode) && ['chromium', 'webkit'].includes(trial.engine) &&
+  Object.hasOwn(safeTargets, trial.target);
+
+function readInventory(evidence, filename) {
   let study;
   try {
     study = JSON.parse(contract.readEvidenceFile(path.join(evidence, filename)).toString('utf8'));
@@ -278,64 +310,170 @@ function readTrialNames(evidence, filename) {
   if (names.length === 0 || names.some((name) =>
     typeof name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name)) ||
     new Set(names).size !== names.length) throw new Error('invalid or duplicate study trial identity');
-  if (Object.hasOwn(study, 'guardJournalSchema') || study.trials.some((trial) => Object.hasOwn(trial, 'trialId'))) {
+  const versioned = Object.hasOwn(study, 'guardJournalSchema') || study.trials.some((trial) => Object.hasOwn(trial, 'trialId'));
+  if (versioned) {
     const ids = study.trials.map((trial) => trial.trialId);
     if (study.guardJournalSchema !== 1 || !ids.every(contract.isTrialId) || new Set(ids).size !== ids.length) {
       throw new Error('invalid or duplicate planned guard trial ID');
     }
   }
-  return new Map(study.trials.map((trial) => [trial.directory, trial]));
+  const revision = study.plannedRevision;
+  return {versioned, revision, trials: new Map(study.trials.map((trial) => [trial.directory, trial]))};
 }
 
-async function main(corePath, evidence, commit, tree, deadline = '250') {
-  if (!corePath || !evidence) {
-    throw new Error('usage: common-replay.mjs R6_CORE EVIDENCE_DIRECTORY COMMIT TREE [DEADLINE_MS]');
+function compareCompletion(completed, result) {
+  const verdict = result.reportedSourceVerdict === 'UNKNOWN' && result.mode === 'observer-loss'
+    ? 'OBSERVATION_INTERRUPTED' : result.sourceVerdict;
+  const observed = {guardExit: result.guardExit, observerExit: result.observerExit, adopted: result.adoptedExits,
+    verdict, closeReceiveNs: result.validatedCloseReceiveNs, browserExitCause: result.cause};
+  // The current launcher reports this from a live process scan. Offline replay
+  // can validate the report's shape, but cannot independently certify residuals.
+  const mismatches = Object.keys(observed).filter((key) => !Object.hasOwn(completed, key) || completed[key] !== observed[key]);
+  if (completed.remainingObservedIdentities !== 0) mismatches.push('remainingObservedIdentities');
+  return mismatches;
+}
+
+function matchesMode(result) {
+  const {mode, guardExit, observerExit, sourceVerdict, externalCancel} = result;
+  switch (mode) {
+  case 'calibration':
+  case 'control':
+    return guardExit === 0 && observerExit === 0 && sourceVerdict === 'ON_TIME' &&
+      result.validatedCloseReceiveNs !== null && !result.crashObserved;
+  case 'cancel':
+    return guardExit === 1 && observerExit === 1 && sourceVerdict === 'PARTIAL' &&
+      externalCancel === 'OBSERVED' && result.observerCancel === 'OBSERVED';
+  case 'channel-loss':
+    return guardExit === 1 && observerExit === 1 && sourceVerdict === 'PARTIAL' &&
+      externalCancel === 'MISSING' && result.channelLoss === 'OBSERVED';
+  case 'observer-loss':
+    return guardExit === 137 && observerExit === -9 && !result.observerReceiptPresent &&
+      result.observerFixtureStop === 'OBSERVED' && result.adoptedWorker;
+  default:
+    return false;
   }
-  const core = await import(pathToFileURL(path.resolve(corePath)));
-  const planned = readTrialNames(evidence, 'study-plan.json');
-  const completed = readTrialNames(evidence, 'study.json');
+}
+
+export function replayStudy(core, evidence, options) {
+  const plan = readInventory(evidence, 'study-plan.json');
+  const completion = readInventory(evidence, 'study.json');
+  const planned = plan?.trials;
+  const completed = completion?.trials;
+  const problems = [];
   if (planned && completed && (planned.size !== completed.size || [...planned.keys()].some((name) => !completed.has(name)))) {
-    throw new Error('planned and completed trial inventories disagree');
+    problems.push('planned and completed trial inventories disagree');
   }
-  if (planned && completed && [...planned].some(([name, {trialId}]) => trialId !== completed.get(name).trialId)) {
-    throw new Error('planned and completed guard trial IDs disagree');
+  if (planned && completed && [...planned].some(([name, {trialId}]) => completed.has(name) && trialId !== completed.get(name).trialId)) {
+    problems.push('planned and completed guard trial IDs disagree');
   }
-  const expected = planned ?? completed;
+  if (plan && completion && (plan.versioned !== completion.versioned || !isDeepStrictEqual(plan.revision, completion.revision))) {
+    problems.push('planned and completed revisions or schemas disagree');
+  }
+  if (plan && completion && !plan.versioned && !completion.versioned && problems.length) {
+    throw new Error(problems[0]);
+  }
   const found = fs.readdirSync(evidence, {withFileTypes: true})
-    .filter((entry) => entry.isDirectory() && ['guard.jsonl', 'trial'].some((marker) =>
+    .filter((entry) => entry.isDirectory() && ['guard.jsonl', 'guard-receipt.json', 'trial'].some((marker) =>
       fs.existsSync(path.join(evidence, entry.name, marker))))
-    .map((entry) => entry.name);
-  const names = [...new Set([...(expected?.keys() ?? []), ...found])].sort();
+    .map((entry) => entry.name).sort();
+  const names = [...new Set([...(planned?.keys() ?? []), ...(completed?.keys() ?? []), ...found])].sort();
   if (names.length === 0) throw new Error('no guarded trials found');
-  const summary = names.map((name) => {
+  let seenVersioned = false;
+  const trials = names.map((name) => {
+    const directory = path.join(evidence, name);
+    const listed = planned?.get(name) ?? completed?.get(name);
     try {
-      if (expected && !expected.has(name)) throw new Error('trial absent from study inventory');
-      const directory = path.join(evidence, name);
       if (!fs.lstatSync(directory).isDirectory()) throw new Error('trial directory is unavailable');
-      const declared = expected?.get(name);
-      const result = replayGuardedTrial(core, directory, {commit, tree, deadlineMs: Number(deadline), plannedTrialId: declared?.trialId});
-      if (declared && ['mode', 'engine', 'target'].some((key) =>
-        Object.hasOwn(declared, key) && declared[key] !== result[key])) throw new Error('trial metadata disagrees with inventory');
-      return result;
-    }
-    catch (error) {
+      // Inspect schema markers before the full replay so incomplete new trials
+      // cannot fall back to a legacy batch merely because validation threw.
+      if (!plan?.versioned && !completion?.versioned && !seenVersioned) {
+        seenVersioned = fs.existsSync(path.join(directory, 'guard-receipt.json'));
+        for (const [file, keys] of [['guard.jsonl', ['trialId', 'guardPid']],
+          ['trial/events.jsonl', ['guardJournalSchema', 'guardPid']]]) {
+          try { seenVersioned ||= readJournal(path.join(directory, file)).rows.some((row) => keys.some((key) => Object.hasOwn(row, key))); }
+          catch (error) { if (error.code !== 'ENOENT') throw error; }
+        }
+      }
+      const result = replayGuardedTrial(core, directory, {...options, plannedRevision: plan?.revision});
+      const errors = [];
+      if ((planned || completed) && !listed) errors.push('TRIAL_ABSENT_FROM_INVENTORY');
+      if (planned && !planned.has(name)) errors.push('TRIAL_ABSENT_FROM_PLAN');
+      for (const [label, inventory, item] of [['PLAN', plan, planned?.get(name)], ['COMPLETION', completion, completed?.get(name)]]) {
+        if (!item) continue;
+        if (inventory.versioned && !validConditions(item)) errors.push(`${label}_INCOMPLETE_TRIAL_CONDITIONS`);
+        if (plannedKeys.some((key) => Object.hasOwn(item, key) && item[key] !== result[key])) {
+          errors.push(`${label}_TRIAL_CONDITIONS_MISMATCH`);
+        }
+        if (inventory.versioned && item.trialId !== result.identity.executionId) errors.push(`${label}_EXECUTION_ID_MISMATCH`);
+        if (label === 'COMPLETION' && inventory.versioned && compareCompletion(item, result).length) {
+          errors.push('COMPLETION_OUTCOME_MISMATCH');
+        }
+      }
+      if ((plan?.versioned || completion?.versioned) && result.format === 'LEGACY_UNVERIFIED') errors.push('MIXED_TRIAL_FORMAT');
+      if (result.format !== 'LEGACY_UNVERIFIED' && result.evidenceIntegrity === 'PASS' && !matchesMode(result)) {
+        errors.push('PLANNED_OPERATION_NOT_OBSERVED');
+      }
+      if (result.format === 'LEGACY_UNVERIFIED' && !plan?.versioned && !completion?.versioned && errors.length) {
+        throw new Error('trial metadata disagrees with inventory');
+      }
+      return {...result, inventoryErrors: errors};
+    } catch (error) {
       return {name, observerStorage: 'PATH_ERROR', guardStorage: 'UNKNOWN',
-        evidenceIntegrity: 'PARTIAL', browserExit: 'UNKNOWN', cause: 'UNKNOWN', errors: [error.message]};
+        evidenceIntegrity: 'PARTIAL', browserExit: 'UNKNOWN', cause: 'UNKNOWN', errors: [error.message], inventoryErrors: []};
     }
   });
+  const versioned = Boolean(plan?.versioned || completion?.versioned || seenVersioned);
+  if (versioned && !plan?.versioned) problems.push('PRELAUNCH_PLAN_UNAVAILABLE');
+  if (versioned && !completion?.versioned) problems.push('COMPLETED_INVENTORY_UNAVAILABLE');
+  if (versioned && !executionSource.isRevision(plan?.revision)) problems.push('PLANNED_REVISION_UNAVAILABLE');
   const runCounts = new Map();
-  for (const trial of summary) {
+  for (const trial of trials) {
     const id = trial.identity?.executionId;
     if (id) runCounts.set(id, (runCounts.get(id) ?? 0) + 1);
   }
-  for (const trial of summary) {
+  for (const trial of trials) {
     if (runCounts.get(trial.identity?.executionId) > 1) {
-      trial.evidenceIntegrity = 'PARTIAL';
-      trial.errors.push('DUPLICATE_TRIAL_RUN_ID');
+      trial.inventoryErrors.push('DUPLICATE_TRIAL_RUN_ID');
+      if (!versioned) {
+        trial.evidenceIntegrity = 'PARTIAL';
+        trial.errors.push('DUPLICATE_TRIAL_RUN_ID');
+      }
+    }
+    if (versioned && trial.identity && trial.provenance.status !== 'PASS') {
+      trial.inventoryErrors.push(`ACQUISITION_PROVENANCE_${trial.provenance.status}`);
     }
   }
-  console.log(JSON.stringify(summary, null, 2));
-  if (summary.some((trial) => trial.errors.length > 0 || trial.evidenceIntegrity === 'PARTIAL')) process.exitCode = 1;
+  const missing = planned ? [...planned.keys()].filter((name) => !found.includes(name)) : [];
+  const unexpected = planned ? found.filter((name) => !planned.has(name)) : [];
+  const verified = trials.filter((trial) => trial.evidenceIntegrity === 'PASS').map(({name}) => name);
+  const coverage = !plan?.versioned ? (versioned ? 'UNKNOWN' : 'LEGACY_UNVERIFIED') :
+    missing.length || unexpected.length || names.length !== planned.size || verified.length !== planned.size ? 'PARTIAL' : 'PASS';
+  const partial = problems.length || trials.some((trial) => trial.errors.length || trial.inventoryErrors.length ||
+    trial.evidenceIntegrity === 'PARTIAL' || (versioned && trial.evidenceIntegrity !== 'PASS'));
+  return {batch: {status: partial ? 'PARTIAL' : versioned ? 'PASS' : 'LEGACY_UNVERIFIED',
+    coverage, planned: planned ? [...planned.keys()].sort() : null, acquired: found, verified, output: names,
+    missing, unexpected, errors: problems}, trials};
+}
+
+async function main(corePath, evidence, commit, tree, ...args) {
+  if (!corePath || !evidence) {
+    throw new Error('usage: common-replay.mjs R6_CORE EVIDENCE_DIRECTORY COMMIT TREE [DEADLINE_MS] [--summary]');
+  }
+  const summary = args.includes('--summary');
+  const values = args.filter((value) => value !== '--summary');
+  const deadlineMs = Number(values[0] ?? '250');
+  if (values.length > 1 || !isSha(commit, 40) || !isSha(tree, 40) || !Number.isSafeInteger(deadlineMs) || deadlineMs < 1) {
+    throw new Error('commit, tree and positive whole-millisecond deadline required');
+  }
+  const coreUrl = pathToFileURL(path.resolve(corePath));
+  const replayer = {adapter: contract.describe(fs.readFileSync(new URL(import.meta.url))),
+    core: contract.describe(fs.readFileSync(coreUrl))};
+  const result = replayStudy(await import(coreUrl), evidence, {commit, tree, deadlineMs, replayer});
+  console.log(JSON.stringify(summary ? result : result.trials, null, 2));
+  if (result.batch.status === 'PARTIAL') {
+    for (const problem of result.batch.errors) console.error(problem);
+    process.exitCode = 1;
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
