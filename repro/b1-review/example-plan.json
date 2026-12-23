@@ -1,0 +1,13 @@
+{
+  "purpose": "PUBLIC_DOCUMENTATION_ONLY",
+  "executionAllowed": false,
+  "decision": "HOLD",
+  "connection": "NOT_CONFIGURED",
+  "storage": "NOT_CONFIGURED",
+  "roles": {
+    "target": "UNASSIGNED",
+    "observer": "UNASSIGNED",
+    "recovery": "UNASSIGNED"
+  },
+  "trials": "NOT_AUTHORIZED"
+}
