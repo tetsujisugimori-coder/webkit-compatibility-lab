@@ -1,0 +1,71 @@
+# Owner-approved finite diagnostic. Separate from the Calculator Memo formal CI.
+name: Calculator Memo #153 notification intervention (one-shot)
+on:
+  push:
+    branches:
+      - diag/calculator-memo-153-notification-20261224
+    paths:
+      - 'repro/calculator-memo-153-notification/**'
+      - '.github/workflows/calculator-memo-153-notification.yml'
+permissions:
+  contents: read
+concurrency:
+  group: calculator-memo-153-notification-one-shot
+  cancel-in-progress: false
+jobs:
+  diagnostic:
+    if: github.repository == 'tetsujisugimori-coder/webkit-compatibility-lab' && github.ref == 'refs/heads/diag/calculator-memo-153-notification-20261224' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: repro/calculator-memo-153-notification
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Start provenance receipt
+        run: |
+          mkdir evidence
+          git show -s --format='%H%n%T%n%P' HEAD > evidence/checkout-before.txt
+          printf '%s\n%s\n%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_EVENT_NAME" > evidence/run.txt
+          sha256sum package.json package-lock.json source/*.mjs ../../.github/workflows/calculator-memo-153-notification.yml > evidence/source-before.sha256
+          cat /etc/os-release > evidence/os-release.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.0'
+      - name: Verify fixed oracle and diagnostic contract
+        run: |
+          node --version > evidence/node-version.txt
+          test "$(sha256sum source/storage-visibility-observation.mjs | cut -d ' ' -f1)" = "5f41539e77b055752b796409d788fdd8213da6d9a5edb2234c1edddb97cf2621"
+          node --test source/*.test.mjs > evidence/synthetic.tap 2>&1
+      - name: Install exact package lock (bounded)
+        run: timeout --signal=TERM --kill-after=10s 120s npm ci --ignore-scripts --no-audit --no-fund > evidence/npm-ci.txt 2>&1
+      - name: Install matching system dependencies (bounded)
+        run: timeout --signal=TERM --kill-after=10s 300s node node_modules/playwright/cli.js install-deps chromium webkit > evidence/install-deps.txt 2>&1
+      - name: Install matching browsers (bounded)
+        run: timeout --signal=TERM --kill-after=10s 180s node node_modules/playwright/cli.js install chromium webkit > evidence/install-browser.txt 2>&1
+      - name: Execute one diagnostic matrix; never rerun
+        run: |
+          set +e
+          timeout --signal=TERM --kill-after=15s 420s node source/run-notification.mjs evidence/browser > evidence/diagnostic.stdout 2> evidence/diagnostic.stderr
+          status=$?
+          printf '%s\n' "$status" > evidence/diagnostic.exit
+          exit "$status"
+      - name: Capture final source identity
+        if: always()
+        run: |
+          mkdir -p evidence
+          git show -s --format='%H%n%T%n%P' HEAD > evidence/checkout-after.txt
+          sha256sum package.json package-lock.json source/*.mjs ../../.github/workflows/calculator-memo-153-notification.yml > evidence/source-after.sha256
+          cmp evidence/checkout-before.txt evidence/checkout-after.txt
+          cmp evidence/source-before.sha256 evidence/source-after.sha256
+      - name: Preserve raw diagnostic receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: calculator-memo-153-notification-${{ github.sha }}-${{ github.run_attempt }}
+          path: repro/calculator-memo-153-notification/evidence/
+          if-no-files-found: error
+          retention-days: 7
