@@ -1,0 +1,7 @@
+# B1 ledger and timing review
+
+Refs #30 and depends on draft PR #32. This is an incomplete, non-operational review copy. It must not be installed or used to run a target. The host and VM entry copies reject execution, and the example units refuse manual start. Actual installation assets, execution policy, host addresses, storage destinations, credentials and private evidence remain outside this PR. The separately controlled B1-r4 full manifest SHA-256 is `821b173e958e245758eda2c710eee2dd9af708dddd0cac983b0eecd96d7a1ba8`. Its release manifest SHA-256 is `51ce665b2f8cef6f546963ce7626d28f03e5768d60c9646ee130f89f2f72068b`. These values identify the private release, not this public copy. See PUBLIC-SCOPE.md for mapping and limitations, and TARGET-CONTRACT.md for unimplemented live requirements.
+
+The separately controlled full release previously passed 99 local synthetic tests. An unprivileged SSH rehearsal used an adapted test policy, fixture transport and simulated activation. It exercised the bundled host_main and verified a signed response, but did not establish the actual root transport or systemd path. ACK remains UNKNOWN.
+
+Test with `python3 -B -m unittest -v test_public test_ledger_review`. Python requires the `cryptography` package. The root ledger, system units, live dummy, browser recovery and original-evidence preservation remain untested. This draft does not authorize a trial, configuration change, HOLD removal, acceptance or merge.
