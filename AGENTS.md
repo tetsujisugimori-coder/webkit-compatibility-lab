@@ -1,6 +1,6 @@
 # Work / AI担当者の作業方針（WebKit互換性ラボ）
 
-適用範囲：本リポジトリで作業するChatGPT Work、Codex、その他のAI担当者・レビュー担当者。既存の所有者承認、[受入区分](docs/policies/acceptance.md)、[証拠方針](docs/policies/evidence.md)、正式発効済みの中央規約（[git-preservation-gate v0.5.0](https://github.com/tetsujisugimori-coder/git-preservation-gate/blob/main/docs/v0.5.0/policy.md)。従前案件は確定済みの適用版・契約を保持し、個別移行条件を確認する、対象作品側のルールが優先する。本ファイルは新たな実験・マージ・本番適用の一括許可ではない。
+適用範囲：本リポジトリで作業するChatGPT Work、Codex、その他のAI担当者・レビュー担当者。既存の所有者承認、[受入区分](docs/policies/acceptance.md)、[証拠方針](docs/policies/evidence.md)、正式発効済みの中央規約（[git-preservation-gate v0.5.0](https://github.com/tetsujisugimori-coder/git-preservation-gate/blob/main/docs/v0.5.0/policy.md)）、対象作品側のルールが優先する。従前案件は確定済みの適用版・契約を保持し、個別移行条件を確認する。本ファイルは新たな実験・マージ・本番適用の一括許可ではない。
 
 ## 目的
 
